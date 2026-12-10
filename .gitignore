@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.ads-ai-assistant/
+config.local.json
+*.db
+*.tsv

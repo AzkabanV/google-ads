@@ -1,0 +1,12 @@
+{
+  "api_base": "https://api.openai.com/v1",
+  "api_key": "",
+  "model": "gpt-4o-mini",
+  "hotkey": "ctrl+alt+a",
+  "apply_method": "editor",
+  "auto_keep_proposals": true,
+  "language": "zh",
+  "account_db": "",
+  "key_delay_sec": 0.45,
+  "after_import_delay_sec": 1.3
+}
