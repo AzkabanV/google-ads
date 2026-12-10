@@ -31,11 +31,11 @@ def main() -> None:
     except ImportError:
         print("当前 Python 没有 Tk。请用 python.org 或系统自带、已安装 Tcl/Tk 的 Python 运行 start.py。")
         sys.exit(1)
-    from ads_assistant.ui import AssistantWindow, enable_macos_first_click
+    from ads_assistant.ui import AssistantWindow, install_macos_mouse_fixes
 
     # 先创建 Tk。提前碰 NSApplication 会让 Tk 找不到自己加上的 macOSVersion，窗口直接起不来。
     root = tk.Tk()
-    enable_macos_first_click(root)
+    install_macos_mouse_fixes(root)
     listener = {"current": None}
 
     def restart_hotkey():

@@ -10,11 +10,11 @@ class ClickTests(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
 
-        from ads_assistant.ui import AssistantWindow, enable_macos_first_click
+        from ads_assistant.ui import AssistantWindow, install_macos_mouse_fixes
 
         self.root = tk.Tk()
         self.addCleanup(self.root.destroy)
-        enable_macos_first_click(self.root)
+        install_macos_mouse_fixes(self.root)
         self.window = AssistantWindow(self.root, None, {}, None)
         self.window.bring_front()
         self.root.update()
@@ -127,3 +127,37 @@ class ClickTests(unittest.TestCase):
         )
         self.assertTrue(native_window.contentView().acceptsFirstMouse_(None))
         self.assertFalse(self.root.attributes("-topmost"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS")
+    def test_macos_content_click_clears_stale_resize_state_but_edge_click_does_not(self):
+        import tkinter as tk
+
+        from AppKit import NSApplication, NSEvent, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("鼠标路由回归")
+        dialog.transient(self.root)
+        self.addCleanup(dialog.destroy)
+        self.root.update()
+        app = NSApplication.sharedApplication()
+        native_window = next(window for window in app.windows() if str(window.title()) == dialog.title())
+        if not native_window.respondsToSelector_(b"setMouseInResizeArea:"):
+            self.skipTest("此版本 Tk 不使用旧缩放标记")
+
+        def native_event(event_type, x, y):
+            return NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+                event_type, (x, y), 0, 0, native_window.windowNumber(), None, 1, 1, 0.0,
+            )
+
+        view = native_window.contentView().frame()
+        y = view.origin.y + view.size.height / 2
+        x = view.origin.x
+        native_window.setMouseInResizeArea_(True)
+        app.tkProcessMouseEvent_(native_event(NSEventTypeLeftMouseDown, x + 1, y))
+        self.assertTrue(native_window.mouseInResizeArea())
+        app.tkProcessMouseEvent_(native_event(NSEventTypeLeftMouseUp, x + 1, y))
+
+        x += view.size.width / 2
+        app.tkProcessMouseEvent_(native_event(NSEventTypeLeftMouseDown, x, y))
+        self.assertFalse(native_window.mouseInResizeArea())
+        app.tkProcessMouseEvent_(native_event(NSEventTypeLeftMouseUp, x, y))

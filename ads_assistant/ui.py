@@ -16,15 +16,17 @@ _KIND_OPTIONS = (
     ("自适应搜索广告", AdKind.RSA),
     ("PMax 素材资源组", AdKind.PMAX),
 )
+_MACOS_MOUSE_FIXES_INSTALLED = False
 
 
 def font_family() -> str:
     return "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
 
-def enable_macos_first_click(root: tk.Tk) -> None:
-    """让 Cocoa 转发激活窗口的那次点击，控件仍按 Tk 自带的规则处理。"""
-    if sys.platform != "darwin" or root.tk.call("tk", "windowingsystem") != "aqua":
+def install_macos_mouse_fixes(root: tk.Tk) -> None:
+    """修正 Aqua 窗口的点击转发，保留 Tk 自带的控件行为。"""
+    global _MACOS_MOUSE_FIXES_INSTALLED
+    if _MACOS_MOUSE_FIXES_INSTALLED or sys.platform != "darwin" or root.tk.call("tk", "windowingsystem") != "aqua":
         return
     try:
         import objc
@@ -37,8 +39,43 @@ def enable_macos_first_click(root: tk.Tk) -> None:
         method = objc.selector(acceptsFirstMouse_, signature=b"Z@:@")
         # 兼容直接实现和继承自 NSView 的两种情况。
         objc.classAddMethods(view_class, [method])
+        _fix_aqua_resize_tracking(objc)
+        _MACOS_MOUSE_FIXES_INSTALLED = True
     except Exception as exc:
-        logging.getLogger("ads_assistant").debug("无法启用 macOS 首次点击：%s", exc)
+        logging.getLogger("ads_assistant").debug("无法修正 macOS 鼠标事件：%s", exc)
+
+
+def _fix_aqua_resize_tracking(objc) -> None:
+    from AppKit import NSApplication, NSEventTypeLeftMouseDown
+    from Foundation import NSInsetRect, NSPointInRect
+
+    application = NSApplication.sharedApplication()
+    selector = b"tkProcessMouseEvent:"
+    if not application.respondsToSelector_(selector):
+        return
+    original = application.methodForSelector_(selector)
+
+    def tkProcessMouseEvent_(app, event):
+        try:
+            if event.type() == NSEventTypeLeftMouseDown:
+                window = event.window()
+                if (
+                    window is not None
+                    and window.respondsToSelector_(b"mouseInResizeArea")
+                    and window.respondsToSelector_(b"setMouseInResizeArea:")
+                    and window.mouseInResizeArea()
+                ):
+                    view = window.contentView()
+                    point = view.convertPoint_fromView_(event.locationInWindow(), None)
+                    # Tk 8.6 有时把内容区标为缩放区，只清除明确落在内容内部的陈旧状态。
+                    if NSPointInRect(point, NSInsetRect(view.bounds(), 8, 8)):
+                        window.setMouseInResizeArea_(False)
+        except Exception as exc:
+            logging.getLogger("ads_assistant").debug("无法核对 macOS 点击位置：%s", exc)
+        return original(app, event)
+
+    method = objc.selector(tkProcessMouseEvent_, selector=selector, signature=b"@@:@")
+    objc.classAddMethods(type(application), [method])
 
 
 def _show_window(widget: tk.Tk) -> None:
