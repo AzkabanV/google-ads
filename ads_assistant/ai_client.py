@@ -4,12 +4,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import ssl
 import urllib.error
 import urllib.request
 
+from ads_assistant.copy_templates import TEMPLATES, TEMPLATES_BY_ID
 from ads_assistant.models import FIELD_LABELS, LIMITS, AdContext, AdKind, ApplyError, GeneratedCopy
 from ads_assistant.textutil import char_count, clean_ad_text, dedupe_keep_order, extract_json_object
+
+
+_PROMOTION_TEXT = re.compile(
+    r"\b(?:silk[\s-]*20|sleep[\s-]*50|coupons?|discounts?|promo(?:tional)?\s+codes?|"
+    r"free\s+shipping|bogo|half[\s-]+price)\b"
+    r"|\b\d+(?:\.\d+)?\s*%\s*(?:off|discount|savings?)\b"
+    r"|\b(?:save|take|extra)\s+\d+(?:\.\d+)?\s*%"
+    r"|折扣|优惠|立减",
+    re.IGNORECASE,
+)
+_TEMPLATE_CATALOG = "\n".join(
+    f"- {template.id}（{template.label}）：{template.product}。{template.direction}优惠：{template.offer}"
+    for template in TEMPLATES
+)
 
 
 def generate_copy(config: dict, ctx: AdContext, kind: AdKind) -> GeneratedCopy:
@@ -69,9 +85,19 @@ def _messages(ctx: AdContext, kind: AdKind) -> list[dict]:
     system = (
         "你是 Google Ads 文案编辑。只输出一个 JSON 对象，不要写解释。"
         "不要承诺第一名、百分百、保本或具体收益。不要编造原文里没有的价格、折扣、排名和时效。"
-        "文案语言跟现有广告保持一致。同一类文案之间不要只换一两个字。"
-        "短标题、长标题、描述都要能单独读懂。"
+        "同一类文案之间不要只换一两个字。短标题、长标题、描述都要能单独读懂。\n"
+        "先结合广告系列、广告组、素材资源组、最终到达网址和现有文案，自行判断是否适用下列 LILYSILK 模板。"
+        "品类和品牌明确匹配时只选一个模板，template_id 原样填写它的 ID；"
+        "无法确认、品类混合或不是该品牌时，填写 JSON null，不要硬套模板。\n"
+        "选用模板时按其创作方向生成自然英文，兼顾 LILYSILK 品牌认知与购买吸引力，只写当前品类。"
+        "不要把集合涉及的多种面料说成每件产品都具备。生成 3 条非促销描述；标题和描述都不要写促销，"
+        "程序会按所选模板补入唯一一条优惠描述。\n"
+        "不选模板时按通用规则生成 4 条描述，文案语言跟现有广告保持一致，不套用任何模板的优惠。\n\n"
+        f"模板目录（ID、品类、创作方向、可用优惠）：\n{_TEMPLATE_CATALOG}"
     )
+    counts = "短标题请给 8 条。"
+    if kind == AdKind.PMAX:
+        counts += "长标题请给 3 条。"
     user = f"""
 广告类型：{kind_name}
 广告系列：{ctx.campaign or "未知"}
@@ -82,14 +108,16 @@ def _messages(ctx: AdContext, kind: AdKind) -> list[dict]:
 当前文案：
 {ctx.summary_text()}
 
-请生成可以替换或追加的新文案，严格使用下面的 JSON 键：
+请按系统提示判断是否使用模板，再生成可替换或追加的文案。严格使用下面的 JSON 键：
 {{
+  "template_id": null,
   "headlines": ["短标题，最多 {limits["headline"].max_count} 条，每条不超过 {limits["headline"].max_chars} 个字符"],
   "long_headlines": ["长标题，最多 {limits["long_headline"].max_count} 条，每条不超过 {limits["long_headline"].max_chars} 个字符"],
-  "descriptions": ["广告描述，最多 {limits["description"].max_count} 条，每条不超过 {limits["description"].max_chars} 个字符"]
+  "descriptions": ["广告描述，每条不超过 {limits["description"].max_chars} 个字符"]
 }}
+template_id 请填你实际选中的模板 ID；不用模板时才保留 null。
 {long_rule}
-短标题请给 8 条，描述请给 4 条。PMax 长标题请给 3 条。宁缺毋滥，超字数的不要输出。
+{counts}宁缺毋滥，超字数的不要输出。
 """.strip()
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -153,6 +181,9 @@ def _request_json(config: dict, messages: list[dict]) -> dict:
 def _from_payload(payload: dict, kind: AdKind) -> GeneratedCopy:
     limits = LIMITS[kind]
     warnings: list[str] = []
+    template_id = payload.get("template_id")
+    # 只接受模型明确返回的有效 ID，不根据广告内容二次匹配。
+    template = TEMPLATES_BY_ID.get(template_id) if isinstance(template_id, str) else None
 
     def take(key: str, field: str) -> list[str]:
         raw_items = payload.get(key) or []
@@ -170,15 +201,19 @@ def _from_payload(payload: dict, kind: AdKind) -> GeneratedCopy:
             text = clean_ad_text(str(item))
             if not text or text == "[]":
                 continue
+            if template and _PROMOTION_TEXT.search(text):
+                continue
             if char_count(text) > max_chars:
                 warnings.append(f"已丢弃超长{FIELD_LABELS[field]}：{text}")
                 continue
             accepted.append(text)
         return dedupe_keep_order(accepted)[:max_count]
 
-    return GeneratedCopy(
-        headlines=take("headlines", "headline"),
-        long_headlines=take("long_headlines", "long_headline"),
-        descriptions=take("descriptions", "description"),
-        warnings=warnings,
-    )
+    headlines = take("headlines", "headline")
+    long_headlines = take("long_headlines", "long_headline")
+    descriptions = take("descriptions", "description")
+    if template:
+        # 固定促销用词，并放进现有界面默认勾选的前两条描述里。
+        descriptions = descriptions[:3]
+        descriptions.insert(1, template.offer)
+    return GeneratedCopy(headlines=headlines, long_headlines=long_headlines, descriptions=descriptions, warnings=warnings)
