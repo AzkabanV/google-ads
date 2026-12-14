@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import simpledialog, ttk
 from urllib.parse import urlsplit
 
-from ads_assistant import macos_permissions, windows_permissions
+from ads_assistant import APP_TITLE, macos_permissions, windows_permissions
 from ads_assistant.config import DEFAULT_CONFIG, save_config
 from ads_assistant.models import LIMITS, AdContext, AdKind, ApplyError
 from ads_assistant.textutil import char_count
@@ -219,7 +219,7 @@ class AssistantWindow:
         self._build()
 
     def _build(self) -> None:
-        self.root.title("Google Ads 文案助手")
+        self.root.title(APP_TITLE)
         self.root.geometry("1080x820")
         self.root.minsize(860, 640)
         style = ttk.Style()
