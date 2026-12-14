@@ -32,8 +32,10 @@ class AssistantService:
                 raise ApplyError("找不到正在运行的 Google Ads Editor。请先打开编辑器并进入账户。")
             self.session.wait(float(self.config.get("key_delay_sec") or 0.45))
             if not self.session.is_front():
+                if sys.platform == "win32":
+                    raise ApplyError("无法切到 Google Ads Editor。请点「检查权限」，再切回编辑器选中广告，按快捷键读取。")
                 raise ApplyError(
-                    "无法把 Google Ads Editor 切到前台。macOS 请到「系统设置 → 隐私与安全性 → 辅助功能」允许当前终端或 Python。"
+                    "无法把 Google Ads Editor 切到前台。macOS 请到「系统设置 → 隐私与安全性 → 辅助功能」允许 Google Ads 文案助手（源码运行时允许终端或 Python）。"
                 )
             self.session.send_copy()
             self.session.wait(0.35)

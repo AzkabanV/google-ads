@@ -9,6 +9,7 @@ import ssl
 import urllib.error
 import urllib.request
 
+from ads_assistant.copy_language import language_hint, matches_script, offer_language, source_script
 from ads_assistant.copy_templates import TEMPLATES, TEMPLATES_BY_ID
 from ads_assistant.models import FIELD_LABELS, LIMITS, AdContext, AdKind, ApplyError, GeneratedCopy
 from ads_assistant.textutil import char_count, clean_ad_text, dedupe_keep_order, extract_json_object
@@ -19,13 +20,18 @@ _PROMOTION_TEXT = re.compile(
     r"free\s+shipping|bogo|half[\s-]+price)\b"
     r"|\b\d+(?:\.\d+)?\s*%\s*(?:off|discount|savings?)\b"
     r"|\b(?:save|take|extra)\s+\d+(?:\.\d+)?\s*%"
-    r"|折扣|优惠|立减",
+    r"|خصم|تخفيض|كود الخصم|نصف السعر|الشحن المجاني"
+    r"|折扣|优惠|優惠|立减|半价|半價|割引|オフ|할인"
+    r"|\b(?:réduction|remise|rabatt|descuento|sconto|desconto|korting|скидка)\b",
     re.IGNORECASE,
 )
 _TEMPLATE_CATALOG = "\n".join(
-    f"- {template.id}（{template.label}）：{template.product}。{template.direction}优惠：{template.offer}"
-    for template in TEMPLATES
+    f"- {template.id}（{template.label}）：{template.product}。{template.direction}" for template in TEMPLATES
 )
+
+
+class _LanguageMismatch(ApplyError):
+    """模型未按原广告的书写系统生成文案。"""
 
 
 def generate_copy(config: dict, ctx: AdContext, kind: AdKind) -> GeneratedCopy:
@@ -36,13 +42,30 @@ def generate_copy(config: dict, ctx: AdContext, kind: AdKind) -> GeneratedCopy:
     if api_key == "mock" or model == "mock":
         return mock_generate(ctx, kind)
     if not api_key:
-        raise ApplyError("还没有填写 API Key。请在配置文件里填写 api_key，或把 model 设为 mock。")
-    payload = _request_json(config, _messages(ctx, kind))
-    return _from_payload(payload, kind)
+        raise ApplyError("请在「AI 设置」里填写密钥，或将模型名称设为 mock 试用离线示例。")
+    script = source_script(ctx)
+    messages = _messages(ctx, kind, script)
+    try:
+        return _from_payload(_request_json(config, messages), kind, script)
+    except _LanguageMismatch:
+        # 仅在模型整批返回错误语言时纠正一次，不把错误候选带入勾选区。
+        correction = "\n上次生成的文字与原广告语言不符。请重新生成全部候选，严格使用原广告的语言。" + language_hint(script)
+        retry = [messages[0], {"role": "user", "content": messages[1]["content"] + correction}]
+        return _from_payload(_request_json(config, retry), kind, script)
 
 
 def mock_generate(ctx: AdContext, kind: AdKind) -> GeneratedCopy:
     """不联网的示例生成，方便检查字数和勾选流程。"""
+    script = source_script(ctx)
+    if script and script != "CJK":
+        # 离线模式不能翻译或创作外语文案，用原文演示，避免拼接中文词缀。
+        result = _from_payload({
+            "headlines": ctx.headlines or ctx.loose_texts,
+            "long_headlines": ctx.long_headlines,
+            "descriptions": ctx.descriptions,
+        }, kind)
+        result.warnings.append("离线模式仅展示原文示例，生成新文案请配置 AI。")
+        return result
     seed = clean_ad_text(
         ctx.asset_group or ctx.ad_group or ctx.campaign or (ctx.loose_texts[0] if ctx.loose_texts else "这款产品")
     )
@@ -78,22 +101,29 @@ def mock_generate(ctx: AdContext, kind: AdKind) -> GeneratedCopy:
     )
 
 
-def _messages(ctx: AdContext, kind: AdKind) -> list[dict]:
+def _messages(ctx: AdContext, kind: AdKind, script: str | None = None) -> list[dict]:
     limits = LIMITS[kind]
+    hint = language_hint(source_script(ctx) if script is None else script)
     kind_name = "PMax 素材资源组" if kind == AdKind.PMAX else "自适应搜索广告"
     long_rule = "需要长标题。" if kind == AdKind.PMAX else "不要输出长标题，long_headlines 设为空数组。"
     system = (
         "你是 Google Ads 文案编辑。只输出一个 JSON 对象，不要写解释。"
+        "最高优先级：无论是否选用模板，文案语言跟现有广告保持一致。"
+        "只根据原短标题、长标题和广告描述判断主要语言，保留当地用语和简繁体。"
+        "没有这些字段时才参考复制到的单元格。品牌、网址、广告系列、广告组、素材资源组名称、"
+        "中文字段名、模板中的英文产品名和说明均不能改变输出语言。"
+        "所有候选逐条使用同一原文语言，品牌名和专有名词可原样保留。"
+        f"{hint}\n"
         "不要承诺第一名、百分百、保本或具体收益。不要编造原文里没有的价格、折扣、排名和时效。"
         "同一类文案之间不要只换一两个字。短标题、长标题、描述都要能单独读懂。\n"
         "先结合广告系列、广告组、素材资源组、最终到达网址和现有文案，自行判断是否适用下列 LILYSILK 模板。"
         "品类和品牌明确匹配时只选一个模板，template_id 原样填写它的 ID；"
         "无法确认、品类混合或不是该品牌时，填写 JSON null，不要硬套模板。\n"
-        "选用模板时按其创作方向生成自然英文，兼顾 LILYSILK 品牌认知与购买吸引力，只写当前品类。"
+        "选用模板时仅参考其品类和创作方向，用原广告语言自然表达，兼顾 LILYSILK 品牌认知与购买吸引力。"
         "不要把集合涉及的多种面料说成每件产品都具备。生成 3 条非促销描述；标题和描述都不要写促销，"
-        "程序会按所选模板补入唯一一条优惠描述。\n"
-        "不选模板时按通用规则生成 4 条描述，文案语言跟现有广告保持一致，不套用任何模板的优惠。\n\n"
-        f"模板目录（ID、品类、创作方向、可用优惠）：\n{_TEMPLATE_CATALOG}"
+        "程序会按所选模板和原文语言补入已核定的优惠描述。\n"
+        "不选模板时按通用规则生成 4 条描述，不套用任何模板的优惠。\n\n"
+        f"模板目录（ID、品类、创作方向）：\n{_TEMPLATE_CATALOG}"
     )
     counts = "短标题请给 8 条。"
     if kind == AdKind.PMAX:
@@ -108,8 +138,10 @@ def _messages(ctx: AdContext, kind: AdKind) -> list[dict]:
 当前文案：
 {ctx.summary_text()}
 
-请按系统提示判断是否使用模板，再生成可替换或追加的文案。严格使用下面的 JSON 键：
+请先识别原广告语言，再判断是否使用模板。短标题、长标题、描述都必须使用原广告语言。{hint}
+严格使用下面的 JSON 键：
 {{
+  "language": "原广告语言的 ISO 639-1 代码，中文区分 zh-Hans 和 zh-Hant",
   "template_id": null,
   "headlines": ["短标题，最多 {limits["headline"].max_count} 条，每条不超过 {limits["headline"].max_chars} 个字符"],
   "long_headlines": ["长标题，最多 {limits["long_headline"].max_count} 条，每条不超过 {limits["long_headline"].max_chars} 个字符"],
@@ -178,14 +210,18 @@ def _request_json(config: dict, messages: list[dict]) -> dict:
         raise ApplyError("模型没有返回可解析的 JSON。") from exc
 
 
-def _from_payload(payload: dict, kind: AdKind) -> GeneratedCopy:
+def _from_payload(payload: dict, kind: AdKind, script: str = "") -> GeneratedCopy:
     limits = LIMITS[kind]
     warnings: list[str] = []
     template_id = payload.get("template_id")
     # 只接受模型明确返回的有效 ID，不根据广告内容二次匹配。
     template = TEMPLATES_BY_ID.get(template_id) if isinstance(template_id, str) else None
+    language = payload.get("language")
+    language = offer_language(script, language if isinstance(language, str) else "")
+    rejected_language = False
 
     def take(key: str, field: str) -> list[str]:
+        nonlocal rejected_language
         raw_items = payload.get(key) or []
         if isinstance(raw_items, str):
             raw_items = [raw_items]
@@ -201,6 +237,9 @@ def _from_payload(payload: dict, kind: AdKind) -> GeneratedCopy:
             text = clean_ad_text(str(item))
             if not text or text == "[]":
                 continue
+            if not matches_script(text, script):
+                rejected_language = True
+                continue
             if template and _PROMOTION_TEXT.search(text):
                 continue
             if char_count(text) > max_chars:
@@ -212,8 +251,15 @@ def _from_payload(payload: dict, kind: AdKind) -> GeneratedCopy:
     headlines = take("headlines", "headline")
     long_headlines = take("long_headlines", "long_headline")
     descriptions = take("descriptions", "description")
+    if rejected_language:
+        if not (headlines or long_headlines or descriptions):
+            raise _LanguageMismatch("AI 返回的文案语言与原广告不一致，已停止生成。请核对原文后重试。")
+        warnings.append("已过滤与原广告语言不符的候选。")
     if template:
-        # 固定促销用词，并放进现有界面默认勾选的前两条描述里。
         descriptions = descriptions[:3]
-        descriptions.insert(1, template.offer)
+        offer = template.offer_for(language)
+        if offer and matches_script(offer, script) and char_count(offer) <= limits["description"].max_chars:
+            descriptions.insert(1, offer)
+        else:
+            warnings.append("暂无匹配原文语言的固定优惠，未插入优惠描述。")
     return GeneratedCopy(headlines=headlines, long_headlines=long_headlines, descriptions=descriptions, warnings=warnings)

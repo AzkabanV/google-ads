@@ -5,10 +5,9 @@ from __future__ import annotations
 import logging
 import socket
 import sys
-import threading
 
 from ads_assistant.config import config_dir, load_config, save_config
-from ads_assistant.hotkey import HotkeyListener, parse_hotkey
+from ads_assistant.hotkey import HotkeyListener
 from ads_assistant.service import AssistantService
 
 
@@ -36,62 +35,36 @@ def main() -> None:
     # 先创建 Tk。提前碰 NSApplication 会让 Tk 找不到自己加上的 macOSVersion，窗口直接起不来。
     root = tk.Tk()
     install_macos_mouse_fixes(root)
-    listener = {"current": None}
+    listener = None
 
-    def restart_hotkey():
+    def sync_hotkey(enabled: bool):
+        nonlocal listener
+        if not enabled:
+            if listener is not None:
+                listener.stop()
+                listener = None
+            return
+        if listener is not None:
+            return
         try:
-            parse_hotkey(config.get("hotkey") or "ctrl+alt+a")
-            if listener["current"] is not None:
-                listener["current"].stop()
-                listener["current"] = None
-            listener["current"] = _start_hotkey(root, window, service, config)
+            # 快捷键和按钮共用主线程上的权限检查，实际读取仍在后台进行。
+            hotkey = HotkeyListener(config.get("hotkey") or "ctrl+alt+a", lambda: root.after(0, window.read_selection, True))
+            hotkey.start()
+            listener = hotkey
         except Exception as exc:
             logging.getLogger("ads_assistant").warning("快捷键不可用：%s", exc)
             window.status_var.set(f"快捷键没有启动：{exc}。仍可以用「读取当前选中」。")
-            raise ValueError(str(exc)) from exc
 
-    window = AssistantWindow(root, service, config, restart_hotkey)
-    try:
-        listener["current"] = _start_hotkey(root, window, service, config)
-    except Exception as exc:  # 没有辅助功能权限或没装 pynput 时，按钮仍然可用。
-        logging.getLogger("ads_assistant").warning("快捷键不可用：%s", exc)
-        window.status_var.set(f"快捷键没有启动：{exc}。仍可以用「读取当前选中」。")
+    window = AssistantWindow(root, service, config, sync_hotkey)
 
     def close():
-        if listener["current"] is not None:
-            listener["current"].stop()
+        sync_hotkey(False)
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", close)
     window.bring_front()
+    root.after(100, window.start_permission_check)
     root.mainloop()
-
-
-def _start_hotkey(root, window, service: AssistantService, config: dict) -> HotkeyListener:
-    state = {"running": False}
-
-    def fire():
-        if state["running"]:
-            return
-        state["running"] = True
-
-        def worker():
-            try:
-                contexts = service.read_selection()
-                error = ""
-            except Exception as exc:
-                contexts = []
-                error = str(exc)
-                logging.getLogger("ads_assistant").info("读取选中项失败：%s", exc)
-            finally:
-                state["running"] = False
-            root.after(0, lambda: window.show_capture(contexts, error, autogenerate=not error))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    hotkey = HotkeyListener(config.get("hotkey") or "ctrl+alt+a", fire)
-    hotkey.start()
-    return hotkey
 
 
 def _acquire_lock() -> None:

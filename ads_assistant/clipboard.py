@@ -1,23 +1,40 @@
-"""系统剪贴板。Mac 用 pbcopy，Windows 用 Unicode 剪贴板。"""
+"""使用各系统的原生 Unicode 剪贴板，避免依赖终端语言环境。"""
 
 from __future__ import annotations
 
-import subprocess
 import sys
+
+
+def _mac_pasteboard():
+    from AppKit import NSPasteboard
+
+    return NSPasteboard.generalPasteboard()
 
 
 class Clipboard:
     def get(self) -> str:
         if sys.platform == "darwin":
-            result = subprocess.run(["pbpaste"], capture_output=True, check=False)
-            return result.stdout.decode("utf-8", errors="replace")
+            import objc
+            from AppKit import NSPasteboardTypeString
+
+            # 读取和写回在后台线程执行，及时释放原生剪贴板对象。
+            with objc.autorelease_pool():
+                value = _mac_pasteboard().stringForType_(NSPasteboardTypeString)
+                return str(value) if value is not None else ""
         if sys.platform == "win32":
             return _windows_get()
         raise OSError("当前系统没有可用的剪贴板实现")
 
     def set(self, text: str) -> None:
         if sys.platform == "darwin":
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+            import objc
+            from AppKit import NSPasteboardTypeString
+
+            with objc.autorelease_pool():
+                board = _mac_pasteboard()
+                board.clearContents()
+                if not board.setString_forType_(text, NSPasteboardTypeString):
+                    raise OSError("无法写入 Mac 剪贴板，已停止粘贴。请重试。")
             return
         if sys.platform == "win32":
             _windows_set(text)

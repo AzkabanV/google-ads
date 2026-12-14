@@ -1,8 +1,39 @@
-"""供模型选择的 LILYSILK 英文广告文案品类模板。"""
+"""供模型选择的 LILYSILK 品类模板和各语种的固定优惠文案。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+
+# 每组依次为常规优惠、第二件真丝枕套优惠。折扣和优惠码不交给模型改写。
+_OFFERS = {
+    "ar": (
+        "تسوّق من LILYSILK واحصل على خصم 20% باستخدام الرمز Silk20.",
+        "احصل على خصم 50% على غطاء الوسادة الحريري الثاني باستخدام الرمز Sleep50.",
+    ),
+    "en": (
+        "Shop LILYSILK and get 20% off with code Silk20.",
+        "Get 50% off your second silk pillowcase with code Sleep50.",
+    ),
+    "zh": ("在 LILYSILK 使用优惠码 Silk20 立享八折。", "使用优惠码 Sleep50，第二件真丝枕套享五折。"),
+    "zh-hant": ("在 LILYSILK 使用優惠碼 Silk20 即享八折。", "使用優惠碼 Sleep50，第二件真絲枕套享五折。"),
+    "ja": ("LILYSILKでコード Silk20 を使うと20%オフ。", "コード Sleep50 でシルク枕カバーの2枚目が50%オフ。"),
+    "ko": ("LILYSILK에서 코드 Silk20 사용 시 20% 할인.", "코드 Sleep50 사용 시 두 번째 실크 베개 커버 50% 할인."),
+    "fr": ("Profitez de 20 % de réduction chez LILYSILK avec le code Silk20.",
+           "Avec le code Sleep50, profitez de 50 % de réduction sur la deuxième taie en soie."),
+    "de": ("Mit dem Code Silk20 bei LILYSILK 20 % sparen.",
+           "Mit dem Code Sleep50 gibt es 50 % Rabatt auf den zweiten Seidenkissenbezug."),
+    "es": ("Consigue un 20 % de descuento en LILYSILK con el código Silk20.",
+           "Usa el código Sleep50 y ahorra un 50 % en la segunda funda de almohada de seda."),
+    "it": ("Ottieni il 20% di sconto su LILYSILK con il codice Silk20.",
+           "Usa il codice Sleep50 per il 50% di sconto sulla seconda federa di seta."),
+    "pt": ("Use o código Silk20 e ganhe 20% de desconto na LILYSILK.",
+           "Use o código Sleep50 e ganhe 50% de desconto na segunda fronha de seda."),
+    "nl": ("Krijg 20% korting bij LILYSILK met de code Silk20.",
+           "Met de code Sleep50 krijg je 50% korting op de tweede zijden kussensloop."),
+    "ru": ("Скидка 20% в LILYSILK по промокоду Silk20.",
+           "Скидка 50% на вторую шёлковую наволочку по промокоду Sleep50."),
+}
 
 
 @dataclass(frozen=True)
@@ -19,9 +50,13 @@ class CopyTemplate:
 
     @property
     def offer(self) -> str:
-        if self.category == "pillowcases":
-            return "Get 50% off your second silk pillowcase with code Sleep50."
-        return "Shop LILYSILK and get 20% off with code Silk20."
+        return self.offer_for("en")
+
+    def offer_for(self, language: str) -> str:
+        offers = _OFFERS.get(language)
+        if not offers:
+            return ""
+        return offers[1] if self.category == "pillowcases" else offers[0]
 
 
 TEMPLATES = (

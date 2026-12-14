@@ -6,8 +6,11 @@ import logging
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import simpledialog, ttk
+from urllib.parse import urlsplit
 
+from ads_assistant import macos_permissions, windows_permissions
+from ads_assistant.config import DEFAULT_CONFIG, save_config
 from ads_assistant.models import LIMITS, AdContext, AdKind, ApplyError
 from ads_assistant.textutil import char_count
 
@@ -143,12 +146,73 @@ class SuggestionGroup:
         return [text.get() for checked, text in self.rows if checked.get()]
 
 
+class AISettings(simpledialog.Dialog):
+    """直接在窗口里配置模型，不需要手动编辑配置文件。"""
+
+    def __init__(self, parent, config):
+        self.config = config
+        super().__init__(parent, "AI 设置")
+
+    def body(self, master):
+        self.fields = {}
+        for row, (key, label) in enumerate(
+            [("api_base", "接口地址"), ("model", "模型名称"), ("api_key", "API Key（密钥）")]
+        ):
+            ttk.Label(master, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=6)
+            entry = ttk.Entry(master, width=43, show="*" if key == "api_key" else "")
+            entry.insert(0, self.config.get(key, DEFAULT_CONFIG[key]))
+            entry.grid(row=row, column=1, padx=8, pady=6)
+            self.fields[key] = entry
+        # 更换服务地址后不沿用旧密钥，避免把它误发给另一家服务商。
+        address = tk.StringVar(master, value=self.fields["api_base"].get())
+        self.fields["api_base"].configure(textvariable=address)
+        address.trace_add("write", lambda *_: self.fields["api_key"].delete(0, "end"))
+        self.address = address
+        ttk.Label(
+            master, text="请向负责人获取以上信息。密钥保存在本机，生成时会将广告内容发送到该接口。\n"
+            "仅试用：将模型名称填为 mock，密钥可留空，不会联网。",
+            wraplength=470,
+        ).grid(row=3, columnspan=2, padx=8, pady=6, sticky="w")
+        self.error = ttk.Label(master, foreground="#b42318")
+        self.error.grid(row=4, columnspan=2, sticky="w", padx=8)
+        return self.fields["api_key"]
+
+    def buttonbox(self):
+        row = ttk.Frame(self)
+        row.pack(pady=(0, 12))
+        ttk.Button(row, text="取消", command=self.cancel).pack(side="left", padx=6)
+        ttk.Button(row, text="保存", command=self.ok).pack(side="left", padx=6)
+        self.bind("<Escape>", self.cancel)
+        self.bind("<Return>", self.ok)
+
+    def validate(self):
+        values = {key: field.get().strip() for key, field in self.fields.items()}
+        try:
+            if values["model"] != "mock":
+                if not values["model"] or not values["api_key"]:
+                    raise ValueError("请填写模型名称和密钥，或将模型名称设为 mock。")
+                url = urlsplit(values["api_base"])
+                if not url.hostname or not (
+                    url.scheme == "https" or (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})
+                ):
+                    raise ValueError("请填写完整的 HTTPS 接口地址，例如 https://api.openai.com/v1。")
+            save_config({**self.config, **values})
+        except (ValueError, OSError) as exc:
+            self.error.configure(text=str(exc))
+            return False
+        # 窗口与服务共享同一个配置对象，保存成功后立即生效。
+        self.config.update(values)
+        self.result = True
+        return True
+
+
 class AssistantWindow:
-    def __init__(self, root: tk.Tk, service, config: dict, on_config_saved):
+    def __init__(self, root: tk.Tk, service, config: dict, sync_hotkey):
         self.root = root
         self.service = service
         self.config = config
-        self.on_config_saved = on_config_saved
+        self.sync_hotkey = sync_hotkey
+        self.permissions = None
         self.contexts: list[AdContext] = []
         self.context = AdContext()
         self._busy = False
@@ -166,7 +230,12 @@ class AssistantWindow:
 
         bar = ttk.Frame(self.root, padding=(12, 10, 12, 0))
         bar.pack(fill="x")
-        ttk.Label(bar, text="在编辑器中选中广告或素材资源组，按快捷键读取。勾选文案后应用，只改本地数据，不发布。").pack(side="left")
+        ttk.Button(bar, text="AI 设置", command=self.open_settings).pack(side="right")
+        if sys.platform in ("darwin", "win32"):
+            ttk.Button(bar, text="检查权限", command=self.check_permissions).pack(side="right", padx=8)
+        self.guide = ttk.Label(bar)
+        self.guide.pack(side="left")
+        self._update_guide()
 
         identity = ttk.LabelFrame(self.root, text="当前广告", padding=10)
         identity.pack(fill="x", padx=12, pady=8)
@@ -227,9 +296,127 @@ class AssistantWindow:
         ttk.Entry(master, textvariable=variable).grid(row=column, column=1, sticky="we", pady=2)
 
     def _idle_status(self) -> str:
+        if isinstance(self.permissions, windows_permissions.Access):
+            if self.permissions.value:
+                return self.permissions.value
+        elif self.permissions and self.permissions.missing:
+            if not self.permissions.accessibility:
+                return "读取和应用需要「辅助功能」权限。点右上角「检查权限」查看设置方法。"
+            return "全局快捷键暂不可用，仍可点击「读取当前选中」。"
         hotkey = self.config.get("hotkey") or "ctrl+alt+a"
         shortcut = "Control+Option+A" if sys.platform == "darwin" and hotkey == "ctrl+alt+a" else hotkey
         return f"快捷键 {shortcut} 。应用只修改编辑器本地数据，不会发布。"
+
+    def _update_guide(self):
+        if "mock" in (self.config.get("model"), self.config.get("api_key")):
+            text = "离线示例模式：仅供试用，不会调用 AI。正式使用请修改「AI 设置」。"
+        elif self.permissions in (windows_permissions.Access.BLOCKED, windows_permissions.Access.UNKNOWN):
+            text = "暂时无法操作编辑器，请点右侧「检查权限」查看解决方法。"
+        elif isinstance(self.permissions, macos_permissions.Permissions) and self.permissions.missing:
+            text = "请检查「" + "、".join(self.permissions.missing) + "」权限。授权后如未生效，请退出并重新打开助手。"
+        elif not self.config.get("api_key"):
+            text = "首次使用请点击右侧「AI 设置」，填写密钥或试用离线示例。"
+        else:
+            text = "在 Google Ads Editor 中选中广告或素材资源组，按快捷键读取，核对文案后再应用。"
+        self.guide.configure(text=text)
+
+    def start_permission_check(self):
+        if sys.platform in ("darwin", "win32"):
+            # 从系统设置或编辑器切回来时静默复查，避免每次切换窗口都弹窗。
+            self.root.bind("<FocusIn>", self._on_focus, add="+")
+        self.check_permissions(startup=True)
+
+    def _on_focus(self, event):
+        if event.widget is self.root:
+            self._refresh_permissions()
+
+    def _refresh_permissions(self):
+        state = windows_permissions.check_permissions() if sys.platform == "win32" else macos_permissions.check_permissions()
+        if self.permissions != state:
+            self.permissions = state
+            self._update_guide()
+            if not self._busy:
+                self.status_var.set(self._idle_status())
+            if self.sync_hotkey:
+                # Windows 可以先启动助手再打开编辑器，快捷键触发时会重新检查目标窗口。
+                self.sync_hotkey(isinstance(state, windows_permissions.Access) or not state.missing)
+        return state
+
+    def check_permissions(self, startup=False):
+        state = self._refresh_permissions()
+        if isinstance(state, windows_permissions.Access):
+            if state == windows_permissions.Access.READY:
+                if not startup:
+                    self.status_var.set("编辑器运行权限检查通过。" + self._idle_status())
+            elif not startup or state != windows_permissions.Access.WAITING:
+                self._guide_windows_permissions(state)
+            return
+        if state.missing:
+            self._guide_permissions(state)
+        elif not startup:
+            self.status_var.set("权限检查通过。" + self._idle_status())
+
+    def _guide_windows_permissions(self, state):
+        if state == windows_permissions.Access.WAITING:
+            self._prompt("等待打开编辑器", state.value + "\n这不表示权限不足。打开账户后也可点「检查权限」。", [("知道了", True)])
+            return
+        if state == windows_permissions.Access.UNKNOWN:
+            self._prompt("暂时无法检查 Windows 权限", state.value + "\n如仍无法检查，请联系电脑管理员。", [("知道了", True)])
+            return
+        message = (
+            "Google Ads Editor 的运行权限高于助手，\nWindows 会阻止助手发送复制和粘贴按键。\n\n"
+            "请保存工作并退出编辑器，再双击正常打开，\n不要选择「以管理员身份运行」。\n\n"
+            "若每次都以管理员身份启动，请在编辑器属性的\n「兼容性」中检查「以管理员身份运行此程序」。\n"
+            "重新打开编辑器后，回到助手会自动复查。"
+        )
+        choice = self._prompt("检查 Windows 权限", message, [("知道了", False), ("打开编辑器属性", True)])
+        if choice and not windows_permissions.open_editor_properties():
+            self._prompt("请手动打开编辑器属性", "右键点击 Google Ads Editor 图标，\n选择「属性 → 兼容性」。", [("知道了", True)])
+
+    def _guide_permissions(self, state):
+        target = "Google Ads 文案助手" if getattr(sys, "frozen", False) else "运行助手的终端或 Python"
+        lines = []
+        if not state.accessibility:
+            lines.append("辅助功能：用于复制选中的广告和写回文案。")
+        if not state.input_monitoring:
+            lines.append("输入监控：用于全局快捷键。")
+            if state.accessibility:
+                lines.append("也可稍后设置，先点「读取当前选中」。")
+        if state.accessibility is None or state.input_monitoring is None:
+            lines.append("部分权限无法自动检测，请手动核对。")
+        lines.extend([
+            "",
+            "请在「系统设置 → 隐私与安全性」中打开",
+            f"「{target}」的对应开关。",
+            "若列表中没有，请点「+」添加。",
+            "返回后会自动复查，未生效请重启助手。",
+        ])
+        buttons = [("稍后设置", None)] + [(f"打开{item}", item) for item in state.missing]
+        choice = self._prompt("检查 Mac 权限", "\n".join(lines), buttons)
+        if choice and not macos_permissions.open_settings(choice):
+            self._prompt("请手动打开系统设置", f"前往「系统设置 → 隐私与安全性 → {choice}」，\n允许「{target}」。",
+                         [("知道了", True)])
+
+    def _can_control_editor(self):
+        state = self._refresh_permissions()
+        if isinstance(state, windows_permissions.Access):
+            if state == windows_permissions.Access.READY:
+                return True
+            self._guide_windows_permissions(state)
+            return False
+        if not state.accessibility:
+            self._guide_permissions(state)
+            return False
+        return True
+
+    def open_settings(self):
+        if self._busy:
+            self.status_var.set("操作完成后再修改 AI 设置。")
+            return
+        if AISettings(self.root, self.config).result:
+            self._update_guide()
+            self.status_var.set("设置已保存。" + self._idle_status())
+            return True
 
     def show_capture(self, contexts: list[AdContext], error: str, autogenerate: bool) -> None:
         if error:
@@ -252,10 +439,18 @@ class AssistantWindow:
         self.target_var.set(labels[0])
         self._show_context(self.contexts[0])
 
-    def read_selection(self) -> None:
-        self._run_worker(self.service.read_selection, self._on_read, "正在读取编辑器里选中的广告…")
+    def read_selection(self, autogenerate=False) -> None:
+        if autogenerate and (self._busy or self.root.tk.call("grab", "current", self.root)):
+            return
+        if not self._can_control_editor():
+            return
+        self._run_worker(self.service.read_selection, lambda items: self.show_capture(items, "", autogenerate),
+                         "正在读取编辑器里选中的广告…")
 
     def generate(self) -> None:
+        if not self.config.get("api_key") and self.config.get("model") != "mock":
+            if not self.open_settings():
+                return
         ctx = self._context_from_form()
         kind = ctx.kind
         if kind == AdKind.UNKNOWN:
@@ -266,6 +461,8 @@ class AssistantWindow:
     def apply_changes(self) -> None:
         if self._busy:
             self.status_var.set("上一个操作还没结束，请稍候再点应用。")
+            return
+        if not self._can_control_editor():
             return
         self.status_var.set("正在检查勾选的文案…")
         ctx = self._context_from_form()
@@ -330,9 +527,6 @@ class AssistantWindow:
             self._prompt("操作没有完成", error, [("知道了", True)])
             return
         done(result)
-
-    def _on_read(self, contexts) -> None:
-        self.show_capture(contexts, "", autogenerate=False)
 
     def _on_generated(self, generated) -> None:
         kind = self._selected_kind()

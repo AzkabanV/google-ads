@@ -14,6 +14,7 @@ from pathlib import Path
 from ads_assistant.clipboard import Clipboard
 from ads_assistant.editor_locator import find_editor_app
 from ads_assistant.models import AdContext, ApplyPlan
+from ads_assistant.windows_permissions import editor_window as _win_hwnd
 
 
 _EDITOR_NAMES = ("Google Ads Editor", "Google AdWords Editor")
@@ -48,6 +49,14 @@ class EditorSession:
         return False
 
     def is_front(self) -> bool:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            current = ctypes.windll.user32.GetForegroundWindow
+            current.restype = wintypes.HWND
+            hwnd = _win_hwnd()
+            return bool(hwnd and current() == hwnd)
         title = _front_name().casefold()
         return "google ads editor" in title or "adwords editor" in title
 
@@ -196,34 +205,7 @@ def _front_name() -> str:
         script = 'tell application "System Events" to get name of first application process whose frontmost is true'
         result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
         return result.stdout.strip()
-    if sys.platform == "win32":
-        return _win_foreground_title()
     return ""
-
-
-def _win_hwnd():
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    found = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buffer = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buffer, length + 1)
-        title = buffer.value.casefold()
-        if "google ads editor" in title or "adwords editor" in title:
-            found.append(hwnd)
-        return True
-
-    user32.EnumWindows(callback, 0)
-    return found[0] if found else None
 
 
 def _win_focus() -> bool:
@@ -231,8 +213,14 @@ def _win_focus() -> bool:
     if not hwnd:
         return False
     import ctypes
+    from ctypes import wintypes
 
     user32 = ctypes.windll.user32
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
     user32.ShowWindow(hwnd, 9)
     foreground = user32.GetForegroundWindow()
     foreground_thread = user32.GetWindowThreadProcessId(foreground, None)
@@ -242,17 +230,6 @@ def _win_focus() -> bool:
     user32.BringWindowToTop(hwnd)
     user32.AttachThreadInput(foreground_thread, target_thread, False)
     return True
-
-
-def _win_foreground_title() -> str:
-    import ctypes
-
-    user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
-    length = user32.GetWindowTextLengthW(hwnd)
-    buffer = ctypes.create_unicode_buffer(length + 1)
-    user32.GetWindowTextW(hwnd, buffer, length + 1)
-    return buffer.value
 
 
 def _editor_windows() -> list[dict]:

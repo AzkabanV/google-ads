@@ -1,0 +1,5 @@
+-r ../requirements.txt
+PyInstaller>=6.12,<7
+Pillow>=10
+certifi
+pbs-installer[download]>=2025.1.6
