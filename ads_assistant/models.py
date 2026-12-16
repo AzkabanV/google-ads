@@ -76,6 +76,7 @@ class AdContext:
     table: str = ""
     local_id: int | None = None
     raw_text: str = ""
+    account_id: str = ""
 
     def target_name(self) -> str:
         if self.kind == AdKind.PMAX or self.asset_group:
@@ -93,7 +94,7 @@ class AdContext:
             blocks.append("广告描述：\n" + "\n".join(f"- {item}" for item in self.descriptions))
         if self.loose_texts:
             blocks.append("复制到的单元格：\n" + "\n".join(f"- {item}" for item in self.loose_texts))
-        if not blocks and self.raw_text:
+        if not blocks and self.raw_text and not self.account_id:
             blocks.append(self.raw_text)
         return "\n\n".join(blocks) if blocks else "（没有读到文案）"
 
@@ -120,6 +121,7 @@ class ApplyPlan:
     needs_create_confirm: bool = False
     # 各类文案只写实际变化的槽位，保留原文用于写入前核对。
     slot_changes: dict[str, list[tuple[int, str, str]]] = field(default_factory=dict)
+    account_id: str = ""
 
 
 @dataclass
@@ -128,6 +130,7 @@ class ApplyOutcome:
     message: str
     tsv_path: str = ""
     backup_path: str = ""
+    pending_review: bool = False
 
 
 class ApplyError(ValueError):

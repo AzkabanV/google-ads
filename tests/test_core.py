@@ -23,6 +23,33 @@ class TextUtilTest(unittest.TestCase):
 
 
 class ParseTest(unittest.TestCase):
+    def test_account_headers_roundtrip_per_row_without_becoming_copy(self):
+        for header in ("Account ID", "Account", "customer_id", "客户 ID", "账号", "账户ID"):
+            with self.subTest(header=header):
+                rows = parse_clipboard(
+                    f"{header}\tCampaign\tAd group\tHeadline 1\n"
+                    "012-345-6789\t品牌\t分组\t旧一\n"
+                    "9876543210\t品牌\t分组\t旧二\n"
+                )
+                self.assertEqual([item.account_id for item in rows], ["0123456789", "9876543210"])
+                self.assertEqual(rows[0].loose_texts, [])
+                self.assertNotIn("0123456789", rows[0].summary_text())
+                plan = build_plan(rows[0], ["一", "二", "三"], [], [], "replace", AdKind.RSA)
+                self.assertIn("0123456789", plan.summary)
+                self.assertTrue(plan.tsv.startswith("Account ID\tCampaign\tAd group\tAd type"))
+                self.assertEqual(parse_clipboard(plan.tsv)[0].account_id, "0123456789")
+
+    def test_account_names_and_unlabelled_numbers_are_not_ids(self):
+        row = parse_clipboard("账号\t广告系列\t素材资源组\nLS-CA\t品牌\t夏季跑鞋")[0]
+        self.assertEqual(row.account_id, "")
+        self.assertEqual(parse_clipboard("1234567890\t品牌\t夏季跑鞋")[0].account_id, "")
+        with self.assertRaisesRegex(ApplyError, "不同的账号"):
+            parse_clipboard("Account ID,Customer ID,Campaign\n1234567890,9876543210,品牌")
+        with self.assertRaisesRegex(ApplyError, "重复的账号"):
+            parse_clipboard("Account ID,Account ID,Campaign\n1234567890,9876543210,品牌")
+        with self.assertRaisesRegex(ApplyError, "10 位"):
+            parse_clipboard("Account ID,Campaign,Ad group\n1234,品牌,分组")
+
     def test_english_header_rsa(self):
         text = "Campaign\tAd group\tAd type\tHeadline 1\tHeadline 1 position\tDescription 1\n品牌\t分组\tResponsive search ad\t旧标题\t1\t旧描述\n"
         found = parse_clipboard(text)
@@ -81,6 +108,7 @@ class ApplyPlanTest(unittest.TestCase):
         )
         plan = build_plan(ctx, ["新的短标题"], [], [], "append", AdKind.PMAX)
         header, row = plan.tsv.splitlines()
+        self.assertTrue(header.startswith("Campaign\tAsset group\t"))
         self.assertIn("Headline 1#Original", header)
         self.assertIn("Headline 4", header)
         self.assertIn("新的短标题", row)

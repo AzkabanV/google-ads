@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ads_assistant.models import LIMITS, FIELD_LABELS, AdContext, AdKind, ApplyError, ApplyPlan
-from ads_assistant.textutil import char_count, clean_ad_text, dedupe_keep_order
+from ads_assistant.textutil import char_count, clean_ad_text, dedupe_keep_order, normalize_account_id
 
 
 def build_plan(
@@ -20,6 +20,9 @@ def build_plan(
     if mode not in {"replace", "append"}:
         raise ApplyError("未知的应用方式。")
     _require_identity(ctx, kind)
+    account_id = normalize_account_id(ctx.account_id)
+    if ctx.account_id and not account_id:
+        raise ApplyError("账号 ID 应为 10 位数字，例如 123-456-7890。请核对目标广告账号。")
 
     limits = LIMITS[kind]
     headlines, headline_changes = _resolve_field(
@@ -52,10 +55,13 @@ def build_plan(
         )
 
     # 必须带上全部原文。编辑器靠这些原文找到同一条广告；只提交新文案或用 [] 清空，会被当成新广告。
-    tsv = _render_tsv(ctx, kind, ctx.headlines, headlines, ctx.long_headlines, long_headlines, ctx.descriptions, descriptions)
+    tsv = _render_tsv(ctx, kind, account_id, headlines, long_headlines, descriptions)
     summary = _summary(ctx, kind, headlines, long_headlines, descriptions, mode)
+    if account_id:
+        summary = f"账号 ID：{account_id}\n{summary}"
     return ApplyPlan(
         kind=kind,
+        account_id=account_id,
         tsv=tsv,
         summary=summary,
         headlines=headlines,
@@ -129,15 +135,16 @@ def _slot_changes(existing: list[str], merged: list[str], mode: str) -> list[tup
 def _render_tsv(
     ctx,
     kind,
-    existing_headlines,
+    account_id,
     headlines,
-    existing_long_headlines,
     long_headlines,
-    existing_descriptions,
     descriptions,
 ) -> str:
     columns: list[str] = ["Campaign"]
     values: list[str] = [ctx.campaign]
+    if account_id:
+        columns.insert(0, "Account ID")
+        values.insert(0, account_id)
     if kind == AdKind.RSA:
         columns.append("Ad group")
         values.append(ctx.ad_group)
@@ -146,10 +153,10 @@ def _render_tsv(
     else:
         columns.append("Asset group")
         values.append(ctx.asset_group)
-    columns, values = _write_field(columns, values, "Headline", existing_headlines, headlines)
+    columns, values = _write_field(columns, values, "Headline", ctx.headlines, headlines)
     if kind != AdKind.RSA:
-        columns, values = _write_field(columns, values, "Long headline", existing_long_headlines, long_headlines)
-    columns, values = _write_field(columns, values, "Description", existing_descriptions, descriptions)
+        columns, values = _write_field(columns, values, "Long headline", ctx.long_headlines, long_headlines)
+    columns, values = _write_field(columns, values, "Description", ctx.descriptions, descriptions)
     return "\t".join(columns) + "\n" + "\t".join(values) + "\n"
 
 

@@ -7,6 +7,34 @@ import unittest
 from unittest.mock import Mock, patch
 
 
+class WindowsAccountTests(unittest.TestCase):
+    @patch.object(sys, "platform", "win32")
+    def test_switching_rows_clears_previous_account_and_allows_manual_input(self):
+        from ads_assistant.models import AdContext
+        from ads_assistant.ui import AssistantWindow
+
+        window = Mock()
+        window.account_var.get.return_value = ""
+        with patch("ads_assistant.ui._set_text"):
+            AssistantWindow._show_context(window, AdContext(account_id="1234567890"))
+            window.account_var.set.assert_called_with("1234567890")
+            window.account_entry.configure.assert_called_with(state="readonly")
+            AssistantWindow._show_context(window, AdContext())
+            window.account_var.set.assert_called_with("")
+            window.account_entry.configure.assert_called_with(state="normal")
+        window.account_var.get.return_value = " 987-654-3210 "
+        self.assertEqual(AssistantWindow._context_from_form(window).account_id, "987-654-3210")
+        self.assertEqual(window.context.account_id, "")
+
+    def test_pending_import_is_never_reported_as_written(self):
+        from ads_assistant.models import ApplyOutcome
+        from ads_assistant.ui import AssistantWindow
+
+        window = Mock()
+        AssistantWindow._on_applied(window, ApplyOutcome(False, "请核对", pending_review=True))
+        self.assertEqual(window._prompt.call_args.args[0], "请核对导入结果")
+
+
 class WindowSizeTests(unittest.TestCase):
     def test_windows_physical_work_area_uses_tk_coordinates(self):
         import ctypes

@@ -6,10 +6,12 @@ import csv
 import io
 import re
 
-from ads_assistant.models import AdContext, AdKind
-from ads_assistant.textutil import clean_ad_text
+from ads_assistant.models import AdContext, AdKind, ApplyError
+from ads_assistant.textutil import clean_ad_text, normalize_account_id
 
 # 编辑器界面可能是中文，但导入表头必须是英文。读取时两种都认。
+_ACCOUNT_HEADERS = {"account", "账号", "帐号", "账户"}
+_ACCOUNT_ID_HEADERS = {"accountid", "customerid", "客户id", "账号id", "帐号id", "账户id", "客户编号"}
 _HEADER_ALIASES = {
     "campaign": "campaign",
     "campaign name": "campaign",
@@ -72,6 +74,9 @@ def _looks_like_header(line: str, delimiter: str) -> bool:
 
 def _parse_with_header(text: str, delimiter: str) -> list[AdContext]:
     reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    headers = reader.fieldnames or []
+    if any(_classify_header(key)[0] in {"account", "account_id"} and headers.count(key) > 1 for key in headers):
+        raise ApplyError("复制的数据中有重复的账号列，请只保留一个目标账号 ID 列再读取。")
     contexts: list[AdContext] = []
     for row in reader:
         ctx = AdContext(source="clipboard", raw_text="")
@@ -92,7 +97,15 @@ def _parse_with_header(text: str, delimiter: str) -> list[AdContext]:
             if is_original:
                 originals[(role, index)] = text
                 continue
-            if role == "campaign":
+            if role in {"account", "account_id"}:
+                # 「账号」也可能只是显示名称，不能当成客户 ID。
+                account_id = normalize_account_id(text)
+                if role == "account_id" and text and not account_id:
+                    raise ApplyError("复制的账号 ID 不是 10 位客户 ID，请核对目标账号列后重新读取。")
+                if account_id and ctx.account_id and account_id != ctx.account_id:
+                    raise ApplyError("同一行中有不同的账号 ID，请核对目标账号后重新读取。")
+                ctx.account_id = account_id or ctx.account_id
+            elif role == "campaign":
                 ctx.campaign = text
             elif role == "ad_group":
                 ctx.ad_group = text
@@ -135,6 +148,11 @@ def _classify_header(header: str) -> tuple[str, int, bool]:
         return "skip", 0, False
     is_original = bool(re.search(r"(#original|#原始)$", text, flags=re.I))
     text = re.sub(r"\s*(#original|#原始)$", "", text, flags=re.I).strip()
+    compact = re.sub(r"[\s_]+", "", text).casefold()
+    if compact in _ACCOUNT_ID_HEADERS:
+        return "account_id", 0, is_original
+    if compact in _ACCOUNT_HEADERS:
+        return "account", 0, is_original
     match = re.match(r"^(.*?)[\s_]*(\d+)$", text)
     index = 1
     base = text

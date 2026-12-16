@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from ads_assistant.editor_locator import find_account_databases
 from ads_assistant.models import AdContext, AdKind, ApplyError, ApplyOutcome, ApplyPlan
 from ads_assistant.parse import parse_clipboard
 from ads_assistant.session import EditorSession
+from ads_assistant.textutil import normalize_account_id
 
 
 class AssistantService:
@@ -54,7 +56,9 @@ class AssistantService:
         if not contexts:
             raise ApplyError("编辑器复制出来的内容无法识别。可以连同英文表头一起复制后再试。")
         for ctx in contexts:
-            ctx.raw_text = copied
+            # 多选时不要把其他行的账号和文案作为当前广告的生成素材。
+            if len(contexts) == 1 and not ctx.account_id:
+                ctx.raw_text = copied
         contexts = [self._enrich(ctx) for ctx in contexts]
         # 剪贴板和本地库可能缺少右侧尚未同步的文案；单选 PMax 时以当前编辑区为准。
         read_group = getattr(self.session, "read_open_asset_group", None)
@@ -120,6 +124,11 @@ class AssistantService:
         return self.execute_plan(ctx, plan, method, auto_keep)
 
     def execute_plan(self, ctx: AdContext, plan: ApplyPlan, method: str, auto_keep: bool) -> ApplyOutcome:
+        if sys.platform == "win32" and method in {"editor", "clipboard"}:
+            if not plan.account_id or plan.account_id != normalize_account_id(ctx.account_id):
+                raise ApplyError("无法确认目标账号，请在「当前广告」中填写或核对 10 位账号 ID 后再应用。")
+            if ctx.db_path and EditorDatabase(Path(ctx.db_path)).account_id not in ("", plan.account_id):
+                raise ApplyError("账号 ID 与补全文案的本地账号不一致，请在目标账号中重新读取。")
         tsv_path = self._save_tsv(plan.tsv)
         if method == "clipboard":
             self.session.set_clipboard(plan.tsv)
@@ -141,11 +150,20 @@ class AssistantService:
                 f"已直接修改编辑器中选中的{target}，没有新建。改动还在本地，没有发布。{plan.summary}",
                 str(tsv_path),
             )
+        if sys.platform == "win32":
+            return ApplyOutcome(
+                False,
+                "已发送导入请求，尚未确认写入。请回到 Google Ads Editor 查看错误或提示，"
+                "核对账号和改动后再手动保留建议。助手没有自动保留或发布。\n" + plan.summary,
+                str(tsv_path),
+                pending_review=True,
+            )
         kept = "并已发送「保留建议更改」。" if auto_keep else "请在编辑器里查看建议后自行保留。"
         return ApplyOutcome(
             True,
-            f"已让 Google Ads Editor 从文本导入这次修改，{kept}改动还在本地，没有发布。{plan.summary}",
+            f"已向 Google Ads Editor 发送导入请求。{kept}请核对导入结果，助手没有发布。{plan.summary}",
             str(tsv_path),
+            pending_review=True,
         )
 
     def open_editor(self) -> str:
@@ -155,14 +173,25 @@ class AssistantService:
             raise ApplyError(str(exc)) from exc
 
     def _enrich(self, ctx: AdContext) -> AdContext:
+        candidate = None
+        # Windows 多账号视图中不能按数据库的修改时间选择目标账号。
+        resolve_account = sys.platform == "win32" and not ctx.account_id
         for path in self.databases():
+            database = EditorDatabase(path)
             try:
-                enriched = EditorDatabase(path).enrich(ctx)
-            except OSError:
+                enriched = database.enrich(ctx, match_account=resolve_account)
+            except (OSError, sqlite3.Error):
+                if resolve_account:
+                    return ctx
                 continue
-            if enriched.table:
+            if not enriched.table:
+                continue
+            if not resolve_account:
                 return enriched
-        return ctx
+            if candidate is not None:
+                return ctx
+            candidate = enriched
+        return candidate or ctx
 
     def _apply_sqlite(self, ctx: AdContext, plan: ApplyPlan, tsv_path: Path) -> ApplyOutcome:
         if self.session.is_running():
@@ -221,14 +250,25 @@ class AssistantService:
             raise ApplyError("没有打开“从文本导入”窗口，已取消粘贴，避免把当前广告复制成一条新广告。请点选广告，让右侧标题框出现后再试。")
         self.session.focus_window(dialog)
         self.session.wait(0.15)
-        if not self.session.is_front():
-            raise ApplyError("编辑器已不在前台，取消粘贴。")
+        if not self.session.is_front(dialog["id"]):
+            raise ApplyError("导入窗口已不在前台，取消粘贴。")
         # 只有确认导入窗口出现后才换剪贴板，失败时不覆盖用户原内容。
         self.session.set_clipboard(plan.tsv)
         self.session.send_paste()
         self.session.wait(0.25)
+        if not self.session.is_front(dialog["id"]):
+            raise ApplyError("导入窗口已不在前台，未发送确认按键。请检查导入窗口。")
         self.session.send_confirm()
-        if auto_keep:
+        if sys.platform == "win32":
+            # 确认按键只会开始校验，不能据此断言导入成功或保留其他待审建议。
+            result = self.session.wait_for_new_window(before | {dialog["id"]}, 3.0)
+            title = (result or {}).get("title", "").casefold()
+            if any(label in title for label in ("检查导入设置", "check import settings", "review import settings")):
+                raise ApplyError(
+                    "编辑器停在「检查导入设置」，尚未确认写入。请查看其中的错误和警告，"
+                    "核对 Account ID 列与目标账号。助手没有自动保留或发布。"
+                )
+        elif auto_keep:
             self.session.wait(float(self.config.get("after_import_delay_sec") or 1.3))
             if self.session.is_front():
                 self.session.send_accept_proposals()

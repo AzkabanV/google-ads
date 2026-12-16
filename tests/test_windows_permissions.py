@@ -57,7 +57,13 @@ class WindowsPermissionTests(unittest.TestCase):
             before = session.snapshot_windows()
             self.assertEqual(before, {42})
             titles[43] = "从文本导入"
-            self.assertEqual(session.wait_for_new_window(before, 0)["id"], 43)
+            dialog = session.wait_for_new_window(before, 0)
+            self.assertEqual(dialog["id"], 43)
+            self.assertEqual(dialog["title"], "从文本导入")
+            titles[44] = "检查导入设置"
+            paths[44] = editor
+            result = session.wait_for_new_window(before | {43}, 0)
+            self.assertEqual(result["title"], "检查导入设置")
 
     def test_editor_does_not_require_product_name_in_title(self):
         with simulated_windows({42: "测试账户"}) as image:

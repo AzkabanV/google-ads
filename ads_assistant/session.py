@@ -49,7 +49,7 @@ class EditorSession:
             return _win_focus()
         return False
 
-    def is_front(self) -> bool:
+    def is_front(self, expected_window: int | None = None) -> bool:
         if sys.platform == "win32":
             import ctypes
             from ctypes import wintypes
@@ -57,7 +57,7 @@ class EditorSession:
             current = ctypes.windll.user32.GetForegroundWindow
             current.restype = wintypes.HWND
             hwnd = _win_hwnd()
-            return bool(hwnd and current() == hwnd)
+            return bool(hwnd and current() == hwnd and (expected_window is None or hwnd == expected_window))
         title = _front_name().casefold()
         return "google ads editor" in title or "adwords editor" in title
 
@@ -269,16 +269,21 @@ def _win_windows() -> list[dict]:
     import ctypes
     from ctypes import wintypes
 
-    get_rect = ctypes.WinDLL("user32", use_last_error=True).GetWindowRect
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    get_rect = user.GetWindowRect
     get_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     found = []
     for hwnd in _win_handles():
         rect = wintypes.RECT()
         if not get_rect(hwnd, ctypes.byref(rect)):
             continue
+        title = ctypes.create_unicode_buffer(512)
+        user.GetWindowTextW(hwnd, title, len(title))
         found.append(
             {
                 "id": int(hwnd),
+                "title": title.value,
                 "x": int(rect.left),
                 "y": int(rect.top),
                 "width": int(rect.right - rect.left),

@@ -145,6 +145,7 @@ class PMaxEditorTest(unittest.TestCase):
         self.assertEqual(self.session.calls.count("paste"), 4)
         self.assertEqual(self.ax.get(self.ax.descriptions[0], "AXValue"), "新说明")
 
+    @patch("ads_assistant.service.sys.platform", "darwin")
     def test_service_bypasses_disabled_import_menu_for_pmax(self):
         def fill(ctx, plan):
             self.session.calls.append("pmax")

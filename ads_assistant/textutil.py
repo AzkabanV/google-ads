@@ -7,6 +7,14 @@ import re
 import unicodedata
 
 
+def normalize_account_id(value: str) -> str:
+    """只接受完整的客户 ID，不从账号名、网址或其他数字中猜测。"""
+    text = (value or "").strip()
+    if not re.fullmatch(r"[0-9]{10}|[0-9]{3}([- ])[0-9]{3}\1[0-9]{4}", text):
+        return ""
+    return text.replace("-", "").replace(" ", "")
+
+
 def clean_ad_text(value: str) -> str:
     """去掉会破坏表格导入的换行和制表符。"""
     text = unicodedata.normalize("NFC", value or "")

@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ads_assistant.models import AdContext, AdKind, ApplyError
-from ads_assistant.textutil import clean_ad_text
+from ads_assistant.textutil import clean_ad_text, normalize_account_id
 
 # 编辑器里广告组的 parentId = 2^34 + 广告组 localId，广告组的 parentId = 2^33 + 广告系列 localId。
 _AD_GROUP_PREFIX = 2**34
@@ -58,6 +58,8 @@ class DatabaseUpdate:
 class EditorDatabase:
     def __init__(self, path: Path):
         self.path = Path(path)
+        match = re.fullmatch(r"ape_(.+)\.db", self.path.name, re.I)
+        self.account_id = normalize_account_id(match.group(1)) if match else ""
 
     def connect(self, readonly: bool = True) -> sqlite3.Connection:
         if readonly:
@@ -103,8 +105,10 @@ class EditorDatabase:
                         return contexts
             return contexts
 
-    def enrich(self, ctx: AdContext) -> AdContext:
+    def enrich(self, ctx: AdContext, *, match_account: bool = False) -> AdContext:
         """用本地库里的完整标题和描述补全剪贴板读到的半行数据。"""
+        if ctx.account_id and (not self.account_id or normalize_account_id(ctx.account_id) != self.account_id):
+            return ctx
         clues = _clues(ctx)
         if not clues:
             return ctx
@@ -115,13 +119,31 @@ class EditorDatabase:
                 for clue in clues[:12]:
                     for row in _rows_matching(conn, schema, clue):
                         found = self._context_from_row(conn, schema, row)
+                        if ctx.kind != AdKind.UNKNOWN and found.kind != ctx.kind:
+                            continue
+                        if any(original and original != actual for original, actual in (
+                            (ctx.campaign, found.campaign),
+                            (ctx.asset_group, found.asset_group),
+                            (ctx.ad_group, found.ad_group),
+                        )):
+                            continue
+                        # 同名组下可能有多条广告，不能用另一条的文案覆盖在编辑器中读到的原文。
+                        if (match_account or ctx.account_id) and any(
+                            copied and stored and copied != stored[:len(copied)]
+                            for copied, stored in (
+                                (ctx.headlines, found.headlines),
+                                (ctx.long_headlines, found.long_headlines),
+                                (ctx.descriptions, found.descriptions),
+                            )
+                        ):
+                            continue
                         score = _match_score(ctx, found, clue)
                         if best is None or score > best[0]:
                             best = (score, found)
                         if score >= 12:
-                            return _merge_context(ctx, found)
+                            return _merge_context(ctx, found, match_account)
             if best and best[0] >= 4:
-                return _merge_context(ctx, best[1])
+                return _merge_context(ctx, best[1], match_account)
         return ctx
 
     def apply_lists(self, ctx: AdContext, headlines: list[str], long_headlines: list[str], descriptions: list[str]) -> DatabaseUpdate:
@@ -152,7 +174,7 @@ class EditorDatabase:
 
     def _context_from_row(self, conn: sqlite3.Connection, schema: TableSchema, row: sqlite3.Row) -> AdContext:
         kind = AdKind.RSA if schema.role == "rsa" else AdKind.PMAX if schema.role == "pmax" else AdKind.UNKNOWN
-        ctx = AdContext(kind=kind, source="database", db_path=str(self.path), table=schema.name)
+        ctx = AdContext(kind=kind, source="database", db_path=str(self.path), table=schema.name, account_id=self.account_id)
         ctx.local_id = _pk_value(row, schema.pk)
         ctx.headlines = _read_field(row, schema, "headline")
         ctx.long_headlines = _read_field(row, schema, "long_headline")
@@ -421,9 +443,17 @@ def _match_score(origin: AdContext, found: AdContext, clue: str) -> int:
     return score
 
 
-def _merge_context(origin: AdContext, found: AdContext) -> AdContext:
+def _merge_context(origin: AdContext, found: AdContext, match_account: bool) -> AdContext:
     """库里的结构化文案优先，剪贴板里已经填好的系列名保留。"""
     merged = AdContext(**{**found.__dict__})
+    # 校验原始数据，不能拿补全后的文案反过来证明账号匹配。
+    merged.account_id = origin.account_id
+    if (match_account and not origin.account_id and origin.campaign
+            and (origin.asset_group or origin.ad_group)
+            and origin.headlines and origin.headlines == found.headlines
+            and (not origin.long_headlines or origin.long_headlines == found.long_headlines)
+            and (not origin.descriptions or origin.descriptions == found.descriptions)):
+        merged.account_id = found.account_id
     merged.campaign = origin.campaign or found.campaign
     merged.ad_group = origin.ad_group or found.ad_group
     merged.asset_group = origin.asset_group or found.asset_group

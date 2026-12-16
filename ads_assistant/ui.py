@@ -311,11 +311,14 @@ class AssistantWindow:
         self.campaign_var = tk.StringVar()
         self.ad_group_var = tk.StringVar()
         self.asset_group_var = tk.StringVar()
+        self.account_var = tk.StringVar()
         self.kind_var = tk.StringVar(value=_KIND_OPTIONS[1][0])
         self.target_var = tk.StringVar()
         self._field(grid, 0, "广告系列", self.campaign_var)
         self._field(grid, 1, "广告组", self.ad_group_var)
         self._field(grid, 2, "素材资源组", self.asset_group_var)
+        if sys.platform == "win32":
+            self.account_entry = self._field(grid, 3, "账号 ID", self.account_var)
         kind_label = ttk.Label(grid, text="类型")
         kind_box = ttk.Combobox(grid, textvariable=self.kind_var, state="readonly", width=22, values=[label for label, _kind in _KIND_OPTIONS])
         kind_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_limits())
@@ -327,7 +330,8 @@ class AssistantWindow:
         def layout_fields(event):
             # 根据控件的实际字体宽度切换单双栏，兼容系统放大文字。
             compact = event.width < 2 * (target_label.winfo_reqwidth() + kind_box.winfo_reqwidth() + 32)
-            row, col = (3, 0) if compact else (0, 2)
+            field_count = 4 if sys.platform == "win32" else 3
+            row, col = (field_count, 0) if compact else (0, 2)
             grid.columnconfigure(3, weight=0 if compact else 1)
             for label, box in ((kind_label, kind_box), (target_label, self.target_box)):
                 label.grid(row=row, column=col, sticky="w", padx=(0 if compact else 16, 4))
@@ -378,9 +382,11 @@ class AssistantWindow:
         _set_text(status_text, self.status_var.get())
         self.status_var.trace_add("write", lambda *_: _set_text(status_text, self.status_var.get()))
 
-    def _field(self, master, column: int, label: str, variable: tk.StringVar) -> None:
+    def _field(self, master, column: int, label: str, variable: tk.StringVar) -> ttk.Entry:
         ttk.Label(master, text=label).grid(row=column, column=0, sticky="w", pady=2)
-        ttk.Entry(master, textvariable=variable).grid(row=column, column=1, sticky="we", pady=2)
+        entry = ttk.Entry(master, textvariable=variable)
+        entry.grid(row=column, column=1, sticky="we", pady=2)
+        return entry
 
     def _idle_status(self) -> str:
         if isinstance(self.permissions, windows_permissions.Access):
@@ -512,7 +518,7 @@ class AssistantWindow:
             return
         self.bring_front()
         self.set_contexts(contexts)
-        self.status_var.set(f"已读取 {len(contexts)} 条。请核对系列和广告组名称，再生成或选择文案。")
+        self.status_var.set(f"已读取 {len(contexts)} 条。请核对目标账号、系列和广告组名称，再生成或选择文案。")
         if autogenerate and (self.config.get("api_key") or "").strip():
             self.generate()
 
@@ -554,6 +560,10 @@ class AssistantWindow:
         self.status_var.set("正在检查勾选的文案…")
         ctx = self._context_from_form()
         try:
+            if sys.platform == "win32" and not ctx.account_id:
+                self.scroll.canvas.yview_moveto(0)
+                self.account_entry.focus_set()
+                raise ApplyError("未读到账号 ID。请在「当前广告」中填写目标广告账号的 10 位客户 ID，不要填经理账号 ID。")
             plan = self.service.plan(
                 ctx,
                 self.headlines.checked_texts(),
@@ -567,11 +577,12 @@ class AssistantWindow:
             self.status_var.set(str(exc))
             self._prompt("无法应用", str(exc), [("知道了", True)])
             return
-        note = (
-            "将直接修改右侧已选中的素材资源组，不使用「粘贴文字」，不处理其他建议。"
-            if plan.kind == AdKind.PMAX and sys.platform == "darwin"
-            else "若需要文本导入，请先在编辑器处理其他待审核的建议。"
-        )
+        if sys.platform == "win32":
+            note = "请核对上方账号 ID。导入后请在编辑器检查结果并手动保留本次建议。"
+        elif plan.kind == AdKind.PMAX and sys.platform == "darwin":
+            note = "将直接修改右侧已选中的素材资源组，不使用「粘贴文字」，不处理其他建议。"
+        else:
+            note = "若需要文本导入，请先在编辑器处理其他待审核的建议。"
         confirmed = self._prompt(
             "确认应用",
             plan.summary + "\n\n这只会修改 Google Ads Editor 里的本地数据，不会发布到 Google。\n\n" + note,
@@ -629,7 +640,8 @@ class AssistantWindow:
 
     def _on_applied(self, outcome) -> None:
         self.status_var.set(outcome.message)
-        self._prompt("已写入本地", outcome.message, [("知道了", True)])
+        title = "请核对导入结果" if outcome.pending_review else "已写入本地"
+        self._prompt(title, outcome.message, [("知道了", True)])
 
     def _prompt(self, title: str, message: str, buttons: list[tuple[str, object]]):
         """用贴在主窗口上的对话框，避免 macOS 把系统弹窗藏到主窗口后面。"""
@@ -697,6 +709,9 @@ class AssistantWindow:
 
     def _show_context(self, ctx: AdContext) -> None:
         self.context = ctx
+        self.account_var.set(ctx.account_id)
+        if sys.platform == "win32":
+            self.account_entry.configure(state="readonly" if ctx.account_id else "normal")
         self.campaign_var.set(ctx.campaign)
         self.ad_group_var.set(ctx.ad_group)
         self.asset_group_var.set(ctx.asset_group)
@@ -711,6 +726,7 @@ class AssistantWindow:
 
     def _context_from_form(self) -> AdContext:
         ctx = AdContext(**{**self.context.__dict__})
+        ctx.account_id = self.account_var.get().strip()
         ctx.campaign = self.campaign_var.get().strip()
         ctx.ad_group = self.ad_group_var.get().strip()
         ctx.asset_group = self.asset_group_var.get().strip()
@@ -739,7 +755,8 @@ class AssistantWindow:
 
     def _context_label(self, ctx: AdContext, index: int) -> str:
         target = ctx.asset_group or ctx.ad_group or "未命名"
-        return f"{index + 1}. {ctx.kind.label} · {ctx.campaign or '未填系列'} / {target}"
+        account = f"{ctx.account_id} · " if ctx.account_id else ""
+        return f"{index + 1}. {account}{ctx.kind.label} · {ctx.campaign or '未填系列'} / {target}"
 
 
 def _label_of(kind: AdKind) -> str:
