@@ -3,10 +3,33 @@
 import ctypes
 import sys
 import unittest
+from contextlib import contextmanager
 from ctypes import wintypes
 from unittest.mock import Mock, call, patch
 
 from ads_assistant import windows_permissions as win
+from ads_assistant.session import EditorSession
+
+
+@contextmanager
+def simulated_windows(titles):
+    """模拟窗口枚举和尺寸，允许测试中动态打开导入对话框。"""
+    user = Mock()
+    user.EnumWindows.side_effect = lambda callback, param: all(callback(hwnd, param) for hwnd in titles)
+    user.IsWindowVisible.return_value = True
+    user.GetWindowTextLengthW.side_effect = lambda hwnd: len(titles[hwnd])
+    user.GetWindowTextW.side_effect = lambda hwnd, buf, size: setattr(buf, "value", titles[hwnd])
+
+    def rect(hwnd, buffer):
+        buffer._obj.right, buffer._obj.bottom = 640, 480
+        return True
+
+    user.GetWindowRect.side_effect = rect
+    with patch.object(sys, "platform", "win32"), \
+            patch.object(ctypes, "WinDLL", create=True, return_value=user), \
+            patch.object(ctypes, "WINFUNCTYPE", create=True, return_value=lambda callback: callback), \
+            patch.object(win, "_image_path") as image:
+        yield image
 
 
 class WindowsPermissionTests(unittest.TestCase):
@@ -22,14 +45,34 @@ class WindowsPermissionTests(unittest.TestCase):
             self.assertEqual(win.check_permissions(), win.Access.WAITING)
             levels.assert_not_called()
 
-    def test_skip_browser_and_find_actual_editor(self):
-        with patch.object(win, "_image_path", side_effect=[r"C:\Google\chrome.exe", r"C:\Google\google_ads_editor.exe"]):
-            self.assertEqual(win._select_editor([17, 42]), 42)
-        with patch.object(win, "_image_path", return_value=r"C:\browser\msedge.exe"):
-            self.assertIsNone(win._select_editor([17]))
-        with patch.object(win, "_image_path", side_effect=PermissionError):
-            with self.assertRaises(PermissionError):
-                win._select_editor([17])
+    def test_localized_editor_and_import_dialog_use_the_same_process_check(self):
+        titles = {17: "Google Ads Editor", 20: "Microsoft Advertising Editor", 42: "测试账户 - Google Ads 编辑器"}
+        editor = r"C:\Google\google_ads_editor.exe"
+        paths = {17: "chrome.exe", 20: "Microsoft.Advertising.Editor.exe", 42: editor, 43: editor}
+        with simulated_windows(titles) as image, patch.object(win, "_integrity_levels", return_value=(8192, 8192)) as levels:
+            image.side_effect = paths.__getitem__
+            self.assertEqual(win.check_permissions(), win.Access.READY)
+            levels.assert_called_once_with(42)
+            session = EditorSession()
+            before = session.snapshot_windows()
+            self.assertEqual(before, {42})
+            titles[43] = "从文本导入"
+            self.assertEqual(session.wait_for_new_window(before, 0)["id"], 43)
+
+    def test_editor_does_not_require_product_name_in_title(self):
+        with simulated_windows({42: "测试账户"}) as image:
+            image.return_value = r"C:\Google\Google Ads Editor.exe"
+            self.assertEqual(win.editor_window(), 42)
+
+    def test_failed_process_query_only_reports_suspected_editor(self):
+        titles = {10: "其他应用", 17: "Google Ads Editor"}
+        with simulated_windows(titles) as image:
+            image.side_effect = [PermissionError(), r"C:\browser\msedge.exe"]
+            self.assertEqual(win.check_permissions(), win.Access.WAITING)
+            titles[17] = "测试账户 - Google Ads 编辑器"
+            image.side_effect = PermissionError
+            with self.assertLogs("ads_assistant", level="ERROR"):
+                self.assertEqual(win.check_permissions(), win.Access.UNKNOWN)
 
     @patch.object(sys, "platform", "win32")
     def test_properties_button_checks_target_before_opening(self):

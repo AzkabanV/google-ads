@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager
 from ctypes import wintypes
 from enum import Enum
@@ -25,19 +26,19 @@ def _is_editor_executable(path: str) -> bool:
 
 
 def editor_window() -> int | None:
+    return next(editor_windows(), None)
+
+
+def editor_windows() -> Iterator[int]:
+    """按窗口前后顺序返回已核实进程的编辑器窗口，包括本地化的导入对话框。"""
     user = ctypes.WinDLL("user32", use_last_error=True)
     windows = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def collect(hwnd, _param):
-        if user.IsWindowVisible(hwnd):
-            length = user.GetWindowTextLengthW(hwnd)
-            if length > 0:
-                title = ctypes.create_unicode_buffer(length + 1)
-                user.GetWindowTextW(hwnd, title, length + 1)
-                text = title.value.casefold()
-                if "google ads editor" in text or "adwords editor" in text:
-                    windows.append(hwnd)
+        # 跳过隐藏窗口和无标题的辅助窗口，不要求标题中出现英文产品名。
+        if user.IsWindowVisible(hwnd) and user.GetWindowTextLengthW(hwnd) > 0:
+            windows.append(hwnd)
         return True
 
     user.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -45,21 +46,24 @@ def editor_window() -> int | None:
     user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     if not user.EnumWindows(collect, 0):
         raise ctypes.WinError(ctypes.get_last_error())
-    return _select_editor(windows)
 
-
-def _select_editor(windows: list[int]) -> int | None:
-    # 在回调之外查询进程，以免 ctypes 吞掉查询异常，误报为编辑器未启动。
+    # 在回调外核实进程。其他程序可能拒绝查询，标题仅用于判断是否需要报告检查失败。
+    found = False
     error = None
     for hwnd in windows:
         try:
-            if _is_editor_executable(_image_path(hwnd)):
-                return hwnd
+            path = _image_path(hwnd)
         except OSError as exc:
-            error = exc
-    if error is not None:
+            title = ctypes.create_unicode_buffer(user.GetWindowTextLengthW(hwnd) + 1)
+            user.GetWindowTextW(hwnd, title, len(title))
+            if any(name in title.value.casefold() for name in ("google ads editor", "adwords editor", "google ads 编辑器")):
+                error = exc
+            continue
+        if _is_editor_executable(path):
+            found = True
+            yield hwnd
+    if not found and error is not None:
         raise error
-    return None
 
 
 def check_permissions() -> Access:

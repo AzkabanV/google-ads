@@ -7,6 +7,73 @@ import unittest
 from unittest.mock import Mock, patch
 
 
+class WindowSizeTests(unittest.TestCase):
+    def test_windows_physical_work_area_uses_tk_coordinates(self):
+        import ctypes
+
+        from ads_assistant.ui import _work_area
+
+        def work_area(action, param, rect, flags):
+            rect._obj.right, rect._obj.bottom = 1920, 1020
+            return True
+
+        root = Mock()
+        root.winfo_screenwidth.return_value = 1280
+        root.winfo_screenheight.return_value = 720
+        with patch.object(sys, "platform", "win32"), patch.object(ctypes, "windll", create=True) as dll:
+            dll.user32.SystemParametersInfoW.side_effect = work_area
+            self.assertEqual(_work_area(root), (0, 0, 1280, 680))
+
+    def test_initial_size_fits_scaled_desktop_and_taskbar(self):
+        from ads_assistant.ui import _fit_window
+
+        for width, height in ((1920, 1040), (1280, 680), (1024, 560), (800, 440), (540, 390)):
+            with self.subTest(width=width, height=height), \
+                    patch("ads_assistant.ui._work_area", return_value=(10, 30, width, height)):
+                root = Mock()
+                _fit_window(root)
+                size, x, y = root.geometry.call_args.args[0].split("+")
+                w, h = map(int, size.split("x"))
+                self.assertLessEqual(int(x) + w, 10 + width)
+                self.assertLessEqual(int(y) + h + 32, 30 + height)
+                self.assertLessEqual(root.minsize.call_args.args[0], w)
+                self.assertLessEqual(root.minsize.call_args.args[1], h)
+
+
+@unittest.skipUnless(os.environ.get("ADS_ASSISTANT_TEST_GUI") == "1", "需要图形会话")
+class LayoutTests(unittest.TestCase):
+    def test_small_window_keeps_actions_and_last_candidate_reachable(self):
+        import tkinter as tk
+
+        from ads_assistant.models import AdContext, GeneratedCopy
+        from ads_assistant.ui import AssistantWindow
+
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        window = AssistantWindow(root, None, {}, None)
+        root.update_idletasks()
+        canvas = window.scroll.canvas
+        for width, height in ((1080, 640), (800, 480), (560, 360), (1000, 600)):
+            with self.subTest(width=width, height=height):
+                root.geometry(f"{width}x{height}")
+                root.update_idletasks()
+                window.set_contexts([AdContext(headlines=["原文"] * 15)])
+                root.update_idletasks()
+                self.assertEqual(canvas.yview()[0], 0)
+                self.assertLess(window.current_text.yview()[1], 1)
+                window._on_generated(GeneratedCopy(["标题"] * 15, ["长标题"] * 5, ["描述"] * 5, ["警告" * 300]))
+                self.assertGreater(canvas.yview()[0], 0)
+                canvas.yview_moveto(1)
+                root.update_idletasks()
+                self.assertGreater(canvas.winfo_height(), 50)
+                last = window.descriptions.frame.winfo_children()[-1]
+                self.assertLessEqual(last.winfo_rooty() + last.winfo_height(), canvas.winfo_rooty() + canvas.winfo_height())
+                for control in window.apply_button.master.winfo_children():
+                    self.assertTrue(control.winfo_ismapped())
+                    self.assertLessEqual(control.winfo_rootx() + control.winfo_width(), root.winfo_rootx() + root.winfo_width())
+                    self.assertLessEqual(control.winfo_rooty() + control.winfo_height(), root.winfo_rooty() + root.winfo_height())
+
+
 @unittest.skipUnless(os.environ.get("ADS_ASSISTANT_TEST_GUI") == "1", "需要图形会话")
 class ClickTests(unittest.TestCase):
     def setUp(self):
@@ -72,16 +139,18 @@ class ClickTests(unittest.TestCase):
             run.assert_called_once()
 
     @patch.object(sys, "platform", "darwin")
-    def test_permissions_ready_starts_hotkey_only_once_without_prompt(self):
+    def test_permissions_ready_only_prompts_on_manual_check(self):
         from ads_assistant import macos_permissions as permissions
 
         self.window.sync_hotkey = Mock()
         with patch.object(permissions, "check_permissions", return_value=permissions.Permissions()), \
                 patch.object(self.window, "_prompt") as prompt:
             self.window.start_permission_check()
+            prompt.assert_not_called()
             self.window.check_permissions()
             self.window.sync_hotkey.assert_called_once_with(True)
-            prompt.assert_not_called()
+            prompt.assert_called_once()
+            self.assertIn("权限已配置成功", prompt.call_args.args[1])
 
     @patch.object(sys, "platform", "win32")
     def test_windows_waits_for_editor_then_rechecks_on_hotkey(self):
@@ -98,8 +167,13 @@ class ClickTests(unittest.TestCase):
             check.return_value = win.Access.READY
             self.window.read_selection(autogenerate=True)
             run.assert_called_once()
+            prompt.assert_not_called()
             self.window.check_permissions()
             self.assertIn("检查通过", self.window.status_var.get())
+            prompt.assert_called_once()
+            self.assertIn("权限已配置成功", prompt.call_args.args[1])
+            self.window.check_permissions()
+            self.assertEqual(prompt.call_count, 2)
 
     @patch.object(sys, "platform", "win32")
     def test_windows_blocked_guides_without_copy_or_apply(self):

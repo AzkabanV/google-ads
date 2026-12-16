@@ -15,6 +15,7 @@ from ads_assistant.clipboard import Clipboard
 from ads_assistant.editor_locator import find_editor_app
 from ads_assistant.models import AdContext, ApplyPlan
 from ads_assistant.windows_permissions import editor_window as _win_hwnd
+from ads_assistant.windows_permissions import editor_windows as _win_handles
 
 
 _EDITOR_NAMES = ("Google Ads Editor", "Google AdWords Editor")
@@ -268,23 +269,13 @@ def _win_windows() -> list[dict]:
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
+    get_rect = ctypes.WinDLL("user32", use_last_error=True).GetWindowRect
+    get_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     found = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buffer = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buffer, length + 1)
-        title = buffer.value.casefold()
-        if "google ads editor" not in title and "adwords editor" not in title:
-            return True
+    for hwnd in _win_handles():
         rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if not get_rect(hwnd, ctypes.byref(rect)):
+            continue
         found.append(
             {
                 "id": int(hwnd),
@@ -294,9 +285,6 @@ def _win_windows() -> list[dict]:
                 "height": int(rect.bottom - rect.top),
             }
         )
-        return True
-
-    user32.EnumWindows(callback, 0)
     return found
 
 

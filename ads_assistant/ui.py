@@ -26,6 +26,68 @@ def font_family() -> str:
     return "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
 
+def _work_area(root: tk.Tk) -> tuple[int, int, int, int]:
+    """用 Tk 所在的逻辑坐标系计算主屏工作区，避开任务栏、菜单栏和程序坞。"""
+    width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                # Windows 可能返回物理像素，而 Tk 在 150% 缩放下只看到 1280×720。
+                scale = max(1.0, rect.right / width, rect.bottom / height)
+                return (int(rect.left / scale), int(rect.top / scale),
+                        int((rect.right - rect.left) / scale), int((rect.bottom - rect.top) / scale))
+        elif sys.platform == "darwin":
+            from AppKit import NSScreen
+
+            screen = NSScreen.screens()[0]
+            frame = screen.visibleFrame()
+            top = screen.frame().size.height - frame.origin.y - frame.size.height
+            return int(frame.origin.x), int(top), int(frame.size.width), int(frame.size.height)
+    except Exception as exc:
+        logging.getLogger("ads_assistant").debug("无法获取桌面工作区：%s", exc)
+    return 0, 0, width, int(height * 0.9)
+
+
+def _fit_window(root: tk.Tk) -> None:
+    left, top, width, height = _work_area(root)
+    # 预留标题栏和边框的空间；最小尺寸不能反过来撑出工作区。
+    w, h = min(1080, width - 32), min(820, height - 64)
+    root.minsize(min(560, w), min(360, h))
+    root.geometry(f"{w}x{h}+{left + (width - w) // 2}+{top + (height - h) // 2}")
+
+
+def _read_only_text(parent, **options) -> tk.Text:
+    """限制文本占用的高度，放不下时显示独立的滚动条。"""
+    parent.columnconfigure(0, weight=1)
+    parent.rowconfigure(0, weight=1)
+    text = tk.Text(parent, wrap="word", relief="flat", highlightthickness=0, takefocus=False,
+                   state="disabled", **options)
+    text.grid(row=0, column=0, sticky="nsew")
+    scrollbar = ttk.Scrollbar(parent, command=text.yview)
+
+    def update_scrollbar(first, last):
+        if float(first) <= 0 and float(last) >= 1:
+            scrollbar.grid_remove()
+        else:
+            scrollbar.grid(row=0, column=1, sticky="ns")
+            scrollbar.set(first, last)
+
+    text.configure(yscrollcommand=update_scrollbar)
+    return text
+
+
+def _set_text(widget: tk.Text, text: str) -> None:
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    widget.insert("1.0", text)
+    widget.yview_moveto(0)
+    widget.configure(state="disabled")
+
+
 def install_macos_mouse_fixes(root: tk.Tk) -> None:
     """修正 Aqua 窗口的点击转发，保留 Tk 自带的控件行为。"""
     global _MACOS_MOUSE_FIXES_INSTALLED
@@ -220,8 +282,9 @@ class AssistantWindow:
 
     def _build(self) -> None:
         self.root.title(APP_TITLE)
-        self.root.geometry("1080x820")
-        self.root.minsize(860, 640)
+        _fit_window(self.root)
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(1, weight=1)
         style = ttk.Style()
         if "clam" in style.theme_names():
             style.theme_use("clam")
@@ -229,16 +292,20 @@ class AssistantWindow:
         self.root.option_add("*Font", (base, 12))
 
         bar = ttk.Frame(self.root, padding=(12, 10, 12, 0))
-        bar.pack(fill="x")
+        bar.grid(row=0, column=0, sticky="ew")
         ttk.Button(bar, text="AI 设置", command=self.open_settings).pack(side="right")
         if sys.platform in ("darwin", "win32"):
             ttk.Button(bar, text="检查权限", command=self.check_permissions).pack(side="right", padx=8)
-        self.guide = ttk.Label(bar)
-        self.guide.pack(side="left")
+        self.guide = ttk.Label(bar, anchor="w")
+        self.guide.pack(side="left", fill="x", expand=True)
+        self.guide.bind("<Configure>", lambda event: self.guide.configure(wraplength=max(1, event.width - 4)))
         self._update_guide()
 
-        identity = ttk.LabelFrame(self.root, text="当前广告", padding=10)
-        identity.pack(fill="x", padx=12, pady=8)
+        # 中间区域独立伸缩，当前广告和候选一起滚动，操作栏不随内容移出窗口。
+        self.scroll = _ScrollArea(self.root)
+        self.scroll.grid(row=1, column=0, sticky="nsew", padx=12, pady=4)
+        identity = ttk.LabelFrame(self.scroll.inner, text="当前广告", padding=10)
+        identity.pack(fill="x", pady=4)
         grid = ttk.Frame(identity)
         grid.pack(fill="x")
         self.campaign_var = tk.StringVar()
@@ -249,28 +316,35 @@ class AssistantWindow:
         self._field(grid, 0, "广告系列", self.campaign_var)
         self._field(grid, 1, "广告组", self.ad_group_var)
         self._field(grid, 2, "素材资源组", self.asset_group_var)
-        ttk.Label(grid, text="类型").grid(row=0, column=2, sticky="w", padx=(16, 4))
+        kind_label = ttk.Label(grid, text="类型")
         kind_box = ttk.Combobox(grid, textvariable=self.kind_var, state="readonly", width=22, values=[label for label, _kind in _KIND_OPTIONS])
-        kind_box.grid(row=0, column=3, sticky="we")
         kind_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_limits())
-        ttk.Label(grid, text="读取结果").grid(row=1, column=2, sticky="w", padx=(16, 4))
+        target_label = ttk.Label(grid, text="读取结果")
         self.target_box = ttk.Combobox(grid, textvariable=self.target_var, state="readonly")
-        self.target_box.grid(row=1, column=3, sticky="we")
         self.target_box.bind("<<ComboboxSelected>>", lambda _event: self._select_context_by_label())
         grid.columnconfigure(1, weight=1)
-        grid.columnconfigure(3, weight=1)
+
+        def layout_fields(event):
+            # 根据控件的实际字体宽度切换单双栏，兼容系统放大文字。
+            compact = event.width < 2 * (target_label.winfo_reqwidth() + kind_box.winfo_reqwidth() + 32)
+            row, col = (3, 0) if compact else (0, 2)
+            grid.columnconfigure(3, weight=0 if compact else 1)
+            for label, box in ((kind_label, kind_box), (target_label, self.target_box)):
+                label.grid(row=row, column=col, sticky="w", padx=(0 if compact else 16, 4))
+                box.grid(row=row, column=col + 1, sticky="ew", pady=2)
+                row += 1
+
+        grid.bind("<Configure>", layout_fields)
 
         actions = ttk.Frame(identity)
         actions.pack(fill="x", pady=(8, 0))
         ttk.Button(actions, text="读取当前选中", command=self.read_selection).pack(side="left")
         ttk.Button(actions, text="生成文案", command=self.generate).pack(side="right")
 
-        self.current_text = tk.Text(identity, height=7, wrap="word", relief="flat", background="#f6f7f8")
-        self.current_text.pack(fill="x", pady=(8, 0))
-        self.current_text.configure(state="disabled")
+        preview = ttk.Frame(identity)
+        preview.pack(fill="x", pady=(8, 0))
+        self.current_text = _read_only_text(preview, width=1, height=5, background="#f6f7f8")
 
-        self.scroll = _ScrollArea(self.root)
-        self.scroll.pack(fill="both", expand=True, padx=12, pady=4)
         limits = LIMITS[AdKind.PMAX]
         self.headlines = SuggestionGroup(self.scroll.inner, "短标题候选", limits["headline"].max_chars)
         self.long_headlines = SuggestionGroup(self.scroll.inner, "长标题候选", limits["long_headline"].max_chars)
@@ -279,17 +353,30 @@ class AssistantWindow:
         self.long_headlines.frame.pack(fill="x", pady=4)
         self.descriptions.frame.pack(fill="x", pady=4)
 
-        footer = ttk.Frame(self.root, padding=(12, 4, 12, 12))
-        footer.pack(fill="x")
+        footer = ttk.Frame(self.root, padding=(12, 4, 12, 6))
+        footer.grid(row=2, column=0, sticky="ew")
         self.mode_var = tk.StringVar(value="append")
-        ttk.Radiobutton(footer, text="追加到现有文案", variable=self.mode_var, value="append").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(footer, text="替换对应文案，保留其余原文", variable=self.mode_var, value="replace").grid(row=0, column=1, sticky="w", padx=12)
+        append = ttk.Radiobutton(footer, text="追加到现有文案", variable=self.mode_var, value="append")
+        append.grid(row=0, column=0, sticky="w")
+        replace = ttk.Radiobutton(footer, text="替换对应文案，保留其余原文", variable=self.mode_var, value="replace")
         self.apply_button = ttk.Button(footer, text="应用", command=self.apply_changes)
-        self.apply_button.grid(row=0, column=3, sticky="e", padx=(12, 0))
-        footer.columnconfigure(3, weight=1)
+        self.apply_button.grid(row=0, column=2, sticky="e", padx=(12, 0))
+        footer.columnconfigure(2, weight=1)
+
+        def layout_footer(event):
+            compact = event.width < sum(w.winfo_reqwidth() for w in (append, replace, self.apply_button)) + 48
+            replace.grid(row=int(compact), column=0 if compact else 1, sticky="w", padx=(0 if compact else 12, 0))
+            self.apply_button.grid_configure(rowspan=2 if compact else 1)
+
+        footer.bind("<Configure>", layout_footer)
 
         self.status_var = tk.StringVar(value=self._idle_status())
-        ttk.Label(self.root, textvariable=self.status_var, padding=(12, 0, 12, 10), foreground="#333333").pack(fill="x")
+        status = ttk.Frame(self.root)
+        status.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
+        status_text = _read_only_text(status, width=1, height=2, foreground="#333333",
+                                      background=style.lookup("TFrame", "background"))
+        _set_text(status_text, self.status_var.get())
+        self.status_var.trace_add("write", lambda *_: _set_text(status_text, self.status_var.get()))
 
     def _field(self, master, column: int, label: str, variable: tk.StringVar) -> None:
         ttk.Label(master, text=label).grid(row=column, column=0, sticky="w", pady=2)
@@ -345,16 +432,16 @@ class AssistantWindow:
     def check_permissions(self, startup=False):
         state = self._refresh_permissions()
         if isinstance(state, windows_permissions.Access):
-            if state == windows_permissions.Access.READY:
-                if not startup:
-                    self.status_var.set("编辑器运行权限检查通过。" + self._idle_status())
-            elif not startup or state != windows_permissions.Access.WAITING:
-                self._guide_windows_permissions(state)
-            return
-        if state.missing:
+            if state != windows_permissions.Access.READY:
+                if not startup or state != windows_permissions.Access.WAITING:
+                    self._guide_windows_permissions(state)
+                return
+        elif state.missing:
             self._guide_permissions(state)
-        elif not startup:
+            return
+        if not startup:
             self.status_var.set("权限检查通过。" + self._idle_status())
+            self._prompt("检查权限", "权限已配置成功。\n请在 Google Ads Editor 中选中广告或素材资源组，\n然后点击「读取当前选中」。", [("知道了", True)])
 
     def _guide_windows_permissions(self, state):
         if state == windows_permissions.Access.WAITING:
@@ -538,6 +625,7 @@ class AssistantWindow:
         self._refresh_limits()
         extra = " ".join(generated.warnings)
         self.status_var.set(("已生成候选。" + extra).strip())
+        self.scroll.show_section(self.headlines.frame)
 
     def _on_applied(self, outcome) -> None:
         self.status_var.set(outcome.message)
@@ -556,13 +644,16 @@ class AssistantWindow:
         dialog.title(title)
         dialog.transient(self.root)
         dialog.resizable(False, False)
-        text = tk.Text(dialog, width=54, height=max(4, min(14, message.count("\n") + 3)), wrap="word", relief="flat", font=(font_family(), 13))
-        text.insert("1.0", message)
-        text.configure(state="disabled", background=dialog.cget("background"))
-        text.pack(padx=16, pady=(16, 8), fill="both")
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(0, weight=1)
+        body = ttk.Frame(dialog)
+        body.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="nsew")
+        text = _read_only_text(body, width=54, height=max(4, min(14, message.count("\n") + 3)),
+                               font=(font_family(), 13), background=dialog.cget("background"))
+        _set_text(text, message)
         result: dict[str, object] = {"value": None}
         row = ttk.Frame(dialog)
-        row.pack(pady=(0, 16))
+        row.grid(row=1, column=0, pady=(0, 16))
 
         def close(value: object) -> None:
             if result.get("done"):
@@ -586,7 +677,9 @@ class AssistantWindow:
         parent_y = self.root.winfo_rooty()
         parent_w = self.root.winfo_width()
         parent_h = self.root.winfo_height()
-        dialog.geometry(f"+{parent_x + max(0, (parent_w - dialog.winfo_reqwidth()) // 2)}+{parent_y + max(0, (parent_h - dialog.winfo_reqheight()) // 3)}")
+        width = min(parent_w, dialog.winfo_reqwidth())
+        height = min(parent_h - 32, dialog.winfo_reqheight())
+        dialog.geometry(f"{width}x{height}+{parent_x + (parent_w - width) // 2}+{parent_y + (parent_h - height) // 3}")
         # 显示后再接管点击，不抢占仍在处理的主窗口鼠标事件。
         dialog.deiconify()
         dialog.wait_visibility()
@@ -609,17 +702,12 @@ class AssistantWindow:
         self.asset_group_var.set(ctx.asset_group)
         if ctx.kind in {AdKind.RSA, AdKind.PMAX}:
             self.kind_var.set(_label_of(ctx.kind))
-        self._set_current_text(ctx.summary_text())
+        _set_text(self.current_text, ctx.summary_text())
         self.headlines.set_items([], 0)
         self.long_headlines.set_items([], 0)
         self.descriptions.set_items([], 0)
         self._refresh_limits()
-
-    def _set_current_text(self, text: str) -> None:
-        self.current_text.configure(state="normal")
-        self.current_text.delete("1.0", "end")
-        self.current_text.insert("1.0", text)
-        self.current_text.configure(state="disabled")
+        self.scroll.canvas.yview_moveto(0)
 
     def _context_from_form(self) -> AdContext:
         ctx = AdContext(**{**self.context.__dict__})
@@ -664,97 +752,50 @@ def _label_of(kind: AdKind) -> str:
 class _ScrollArea(ttk.Frame):
     def __init__(self, master):
         super().__init__(master)
-        self.canvas = tk.Canvas(self, highlightthickness=0, background="#ffffff")
+        self.canvas = tk.Canvas(self, width=1, height=1, highlightthickness=0, background="#ffffff")
         self.inner = ttk.Frame(self.canvas)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scroll.set)
-        self.canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
         window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(window, width=event.width))
         self._wheel_step = 0
         self._wheel_job = None
-        self._wheel_unbind_job = None
-        self._wheel_armed = False
         self.canvas.configure(takefocus=False)
-        if sys.platform == "darwin":
-            # 全局滚轮绑定在 macOS 上会把按钮点击吃掉，所以只绑在候选列表内部。
-            self._bind_wheel_tree(self.canvas)
-            self.inner.bind("<Configure>", lambda _event: self._bind_wheel_tree(self.canvas), add="+")
-        else:
-            # 只在指针进入候选列表时才挂上全局滚轮，离开后再卸掉。
-            for widget in (self, self.canvas, self.inner):
-                widget.bind("<Enter>", self._arm_wheel, add="+")
-                widget.bind("<Leave>", self._disarm_wheel, add="+")
+        # 只接收主窗口内的事件，动态新增的候选行也能滚动，不干扰弹窗。
+        master.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        master.bind("<FocusIn>", self._show_focused, add="+")
 
-    def _bind_wheel_tree(self, widget) -> None:
-        self._bind_wheel_widget(widget)
-        for child in widget.winfo_children():
-            self._bind_wheel_tree(child)
+    def show_section(self, section):
+        # 等候选行的尺寸和滚动范围更新后再定位。
+        self.update_idletasks()
+        self.canvas.yview_moveto(section.winfo_y() / self.inner.winfo_height())
 
-    def _bind_wheel_widget(self, widget) -> None:
-        if getattr(widget, "_wheel_bound", False):
+    def _show_focused(self, event):
+        # 用 Tab 切换到屏幕外的输入框时，将其滚到可见范围。
+        widget = event.widget
+        if not str(widget).startswith(f"{self.inner}.") or isinstance(widget, (ttk.Frame, ttk.LabelFrame)):
             return
-        widget._wheel_bound = True
-        widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
-
-    def _arm_wheel(self, _event=None) -> None:
-        if self._wheel_unbind_job is not None:
-            self.after_cancel(self._wheel_unbind_job)
-            self._wheel_unbind_job = None
-        if self._wheel_armed:
-            return
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        self._wheel_armed = True
-
-    def _disarm_wheel(self, _event=None) -> None:
-        # 移到子控件上会先离开父控件。等一小会儿再看指针还在不在列表里。
-        if self._wheel_unbind_job is not None:
-            self.after_cancel(self._wheel_unbind_job)
-        self._wheel_unbind_job = self.after(30, self._unbind_wheel_if_outside)
-
-    def _unbind_wheel_if_outside(self) -> None:
-        self._wheel_unbind_job = None
-        hovered = self.winfo_containing(self.winfo_pointerx(), self.winfo_pointery())
-        widget = hovered
-        while widget is not None:
-            if widget == self:
-                return
-            widget = getattr(widget, "master", None)
-        if self._wheel_armed:
-            self.canvas.unbind_all("<MouseWheel>")
-            self._wheel_armed = False
+        top = widget.winfo_rooty() - self.canvas.winfo_rooty()
+        bottom = top + widget.winfo_height() - self.canvas.winfo_height()
+        offset = min(0, top) or max(0, bottom)
+        if offset:
+            self.canvas.yview_moveto((self.canvas.canvasy(0) + offset) / self.inner.winfo_height())
 
     def _on_mousewheel(self, event):
-        if event.state & 0x100:
+        if event.state & 0x100 or not event.delta:
             return
-        hovered = self.winfo_containing(self.winfo_pointerx(), self.winfo_pointery())
-        if not self._pointer_over_list(hovered):
+        hovered = self.winfo_containing(event.x_root, event.y_root)
+        if not str(hovered).startswith(f"{self}.") or isinstance(hovered, ttk.Combobox):
+            return
+        if isinstance(hovered, tk.Text) and hovered.yview() != (0.0, 1.0):
             return
         step = -1 * int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
         self._wheel_step += step
         if self._wheel_job is None:
             self._wheel_job = self.after(16, self._flush_wheel)
-
-    def _pointer_over_list(self, widget) -> bool:
-        leaf = widget
-        inside = False
-        while widget is not None:
-            if widget == self:
-                inside = True
-                break
-            widget = getattr(widget, "master", None)
-        if not inside or leaf is None:
-            return False
-        try:
-            kind = leaf.winfo_class()
-        except tk.TclError:
-            return False
-        # 点在输入框、勾选框或按钮上时不滚动，否则触控板会把控件从光标下挪走。
-        if kind in {"TEntry", "Entry", "Text", "TButton", "Button", "TCheckbutton", "Checkbutton", "TCombobox", "TRadiobutton"}:
-            return False
-        return True
 
     def _flush_wheel(self) -> None:
         self._wheel_job = None
